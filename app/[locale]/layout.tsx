@@ -45,7 +45,9 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { locale } = await params;
   const meta = localeMetadata[locale] || localeMetadata.tr;
-  const googleVerification = process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION;
+  const googleVerification =
+    process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION ||
+    'KTWbLLTpuKtq9G1zlLpfwzBoRMm1b89kjNObdcrH5qM';
 
   return {
     metadataBase: new URL(siteUrl),

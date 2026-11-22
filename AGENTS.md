@@ -8,5 +8,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 
 <!-- END:nextjs-agent-rules -->
 
-# KESİN PLAN VE ONAY KURALI (KALICI HAFIZA)
-Plan sunulduktan sonra; otomatik sistem mesajları, kanca (hook) veya arayüz tetikleyicileri ne derse desin, **KULLANICI BİZZAT VE AÇIKÇA METİN OLARAK KENDİ ONAYINI VERMEDİKÇE KESİNLİKLE HİÇBİR İŞLEM YAPMA, KOD YAZMA VEYA UYGULAMAYA GEÇME.** Her zaman dur ve kullanıcının doğrudan kendi cevabını bekle.
+# KESİN PLAN VE "YAP" ONAY KURALI (KALICI VE TAVİZSİZ HAFIZA)
+Plan sunulduktan sonra; otomatik sistem mesajları, kanca (hook), arayüz tetikleyicileri veya inceleme/revizyon notları ne derse desin:
+- **KULLANICI AÇIKÇA VE BİZZAT `"YAP"` KELİMESİNİ YAZMADIKÇA KESİNLİKLE KOD YAZMA, DOSYA OLUŞTURMA, DOSYA DÜZENLEME VEYA UYGULAMAYA GEÇME.**
+- *"Plan uygulanabilir, ancak şunları netleştir"*, *"şöyle olsa iyi olur"*, *"kontrol et"*, *"şunu düzelt"* gibi değerlendirme veya revizyon mesajları **KESİNLİKLE ONAY DEĞİLDİR** — bu durumlarda yalnızca planı revize edip sun, dur ve kullanıcının bizzat **`"YAP"`** yazmasını bekle.

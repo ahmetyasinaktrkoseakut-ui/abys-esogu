@@ -20,6 +20,7 @@
     "@tiptap/react": "^3.31.3",
     "@tiptap/starter-kit": "^3.31.3",
     "@types/dompurify": "^3.0.5",
+    "@vercel/analytics": "^2.0.1",
     "docxtemplater": "^3.71.1",
     "dompurify": "^3.4.2",
     "dotenv": "^17.4.2",

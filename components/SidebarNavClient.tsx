@@ -165,7 +165,7 @@ export default function SidebarNavClient({ isAdmin, isObserver = false, userId, 
                   {isAdmin && (
                     <Link href="/uni-puko" className={getLinkClass('/uni-puko')}>
                       <FileCheck className="w-5 h-5 flex-shrink-0" />
-                      Üniversite PUKÖ
+                      {t('uni_puko')}
                     </Link>
                   )}
                   <Link href="/onerilenler" className={getLinkClass('/onerilenler')}>

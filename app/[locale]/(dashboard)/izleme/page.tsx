@@ -41,7 +41,7 @@ export default function IzlemePage() {
   const [isStressModalOpen, setIsStressModalOpen] = useState(false);
   const [isTestingStress, setIsTestingStress] = useState(false);
   const [stressResults, setStressResults] = useState<StresTestiSonucu | null>(null);
-  const [stressActiveTab, setStressActiveTab] = useState<'odryok' | 'kanitfark' | 'ingilizceodr'>('odryok');
+  const [stressActiveTab, setStressActiveTab] = useState<'odryok' | 'kanitfark' | 'ingilizceodr' | 'kaliteelkitabi' | 'eylemplani'>('odryok');
   const [istisnaMap, setIstisnaMap] = useState<Map<string, StresIstisnaKaydi>>(new Map());
   const [gosterIstisnalar, setGosterIstisnalar] = useState(false);
   const [islemYapilanAnahtar, setIslemYapilanAnahtar] = useState<string | null>(null);
@@ -218,29 +218,43 @@ export default function IzlemePage() {
     if (!selectedPeriod) return;
     setIsTestingStress(true);
     try {
-      const [pukoRes, altRes, odrRes, istisnalarMap] = await Promise.all([
+      const [pukoRes, altRes, odrRes, eylemRes, istisnalarMap] = await Promise.all([
         supabase
           .from('puko_degerlendirmeleri')
           .select('alt_olcut_id, durum, puko_asamasi, kanit_dosyalari, aciklama, donem_id')
           .eq('donem_id', selectedPeriod.id),
         supabase
           .from('alt_olcutler')
-          .select('id, kod, olcut_adi')
+          .select('id, kod, olcut_adi, kalite_el_kitabi')
           .order('kod'),
         supabase
           .from('ozdegerlendirme_raporlari')
           .select('alt_olcut_id, icerik, icerik_en, kanitlar, onay_durumu, donem_id')
           .eq('donem_id', selectedPeriod.id)
           .order('olusturulma_tarihi', { ascending: true }),
+        supabase
+          .from('eylem_planlari')
+          .select('id, alt_olcut_id, donem_id, iyilestirme_alani, bulgular, eylem_faaliyet, sorumlu, takvim, basari_gostergesi, riskler, izleme_durumu')
+          .eq('donem_id', selectedPeriod.id),
         getirStresIstisnalari(supabase, selectedPeriod.id).catch(err => {
           console.warn('İstisnalar yüklenemedi:', err);
           return new Map<string, StresIstisnaKaydi>();
         }),
       ]);
 
-      if (pukoRes.error || altRes.error || odrRes.error) {
-        const errorMsg = pukoRes.error?.message || altRes.error?.message || odrRes.error?.message || tStress('db_query_error');
-        console.error('Stres testi sorgu hatası:', { pukoErr: pukoRes.error, altErr: altRes.error, odrErr: odrRes.error });
+      if (pukoRes.error || altRes.error || odrRes.error || eylemRes.error) {
+        const errorMsg =
+          pukoRes.error?.message ||
+          altRes.error?.message ||
+          odrRes.error?.message ||
+          eylemRes.error?.message ||
+          tStress('db_query_error');
+        console.error('Stres testi sorgu hatası:', {
+          pukoErr: pukoRes.error,
+          altErr: altRes.error,
+          odrErr: odrRes.error,
+          eylemErr: eylemRes.error,
+        });
         toast.error(tStress('test_run_failed', { error: errorMsg }));
         return;
       }
@@ -251,6 +265,7 @@ export default function IzlemePage() {
         altOlcutler: altRes.data || [],
         pukoListesi: pukoRes.data || [],
         odrListesi: odrRes.data || [],
+        eylemListesi: eylemRes.data || [],
       });
       setStressResults(result);
 
@@ -264,8 +279,14 @@ export default function IzlemePage() {
         setStressActiveTab('odryok');
       } else if (filtrelenmisSonuc.asamadaVarOdrdeYok.length > 0) {
         setStressActiveTab('kanitfark');
-      } else {
+      } else if (filtrelenmisSonuc.ingilizceOdrSorunlari.length > 0) {
         setStressActiveTab('ingilizceodr');
+      } else if (filtrelenmisSonuc.kaliteElKitabiSorunlari.length > 0) {
+        setStressActiveTab('kaliteelkitabi');
+      } else if (filtrelenmisSonuc.eylemPlaniSorunlari.length > 0) {
+        setStressActiveTab('eylemplani');
+      } else {
+        setStressActiveTab('odryok');
       }
 
       setIsStressModalOpen(true);
@@ -517,7 +538,14 @@ export default function IzlemePage() {
                 })
               : {
                   filtrelenmisSonuc: stressResults,
-                  istisnaliSayilar: { odrAlinmamis: 0, asamadaVarOdrdeYok: 0, ingilizceOdr: 0, toplamIstisna: 0 },
+                  istisnaliSayilar: {
+                    odrAlinmamis: 0,
+                    asamadaVarOdrdeYok: 0,
+                    ingilizceOdr: 0,
+                    kaliteElKitabi: 0,
+                    eylemPlani: 0,
+                    toplamIstisna: 0,
+                  },
                 };
 
             return (
@@ -606,6 +634,38 @@ export default function IzlemePage() {
                       (filtrelenmisSonuc?.ingilizceOdrSorunlari?.length || 0) > 0 ? 'bg-purple-100 text-purple-700' : 'bg-slate-200 text-slate-600'
                     }`}>
                       {filtrelenmisSonuc?.ingilizceOdrSorunlari?.length || 0}
+                    </span>
+                  </button>
+
+                  <button
+                    onClick={() => setStressActiveTab('kaliteelkitabi')}
+                    className={`pb-3 px-4 text-xs font-bold transition-colors border-b-2 flex items-center gap-2 shrink-0 ${
+                      stressActiveTab === 'kaliteelkitabi'
+                        ? 'border-teal-600 text-teal-700'
+                        : 'border-transparent text-slate-500 hover:text-slate-700'
+                    }`}
+                  >
+                    <span>{tStress('tab_kalite_el_kitabi')}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                      (filtrelenmisSonuc?.kaliteElKitabiSorunlari?.length || 0) > 0 ? 'bg-teal-100 text-teal-800' : 'bg-slate-200 text-slate-600'
+                    }`}>
+                      {filtrelenmisSonuc?.kaliteElKitabiSorunlari?.length || 0}
+                    </span>
+                  </button>
+
+                  <button
+                    onClick={() => setStressActiveTab('eylemplani')}
+                    className={`pb-3 px-4 text-xs font-bold transition-colors border-b-2 flex items-center gap-2 shrink-0 ${
+                      stressActiveTab === 'eylemplani'
+                        ? 'border-rose-600 text-rose-700'
+                        : 'border-transparent text-slate-500 hover:text-slate-700'
+                    }`}
+                  >
+                    <span>{tStress('tab_eylem_plani')}</span>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                      (filtrelenmisSonuc?.eylemPlaniSorunlari?.length || 0) > 0 ? 'bg-rose-100 text-rose-800' : 'bg-slate-200 text-slate-600'
+                    }`}>
+                      {filtrelenmisSonuc?.eylemPlaniSorunlari?.length || 0}
                     </span>
                   </button>
                 </div>
@@ -807,7 +867,7 @@ export default function IzlemePage() {
                         </div>
                       );
                     })()
-                  ) : (
+                  ) : stressActiveTab === 'ingilizceodr' ? (
                     (() => {
                       const items = (gosterIstisnalar ? stressResults?.ingilizceOdrSorunlari : filtrelenmisSonuc?.ingilizceOdrSorunlari) || [];
                       if (items.length === 0) {
@@ -915,6 +975,247 @@ export default function IzlemePage() {
                                     className="text-xs font-bold text-purple-600 hover:text-purple-800 flex items-center gap-1 shrink-0 px-2.5 py-1 rounded-lg hover:bg-purple-50"
                                   >
                                     {tStress('go_to_odr')} <ChevronRight className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()
+                  ) : stressActiveTab === 'kaliteelkitabi' ? (
+                    (() => {
+                      const items = (gosterIstisnalar ? stressResults?.kaliteElKitabiSorunlari : filtrelenmisSonuc?.kaliteElKitabiSorunlari) || [];
+                      if (items.length === 0) {
+                        return <div className="p-8 text-center text-slate-400 text-sm">{tStress('tab_kek_empty')}</div>;
+                      }
+                      return (
+                        <div className="divide-y divide-slate-100">
+                          {items.map((item, idx) => {
+                            const key = buildIstisnaAnahtari({
+                              donemId: selectedPeriod?.id || '',
+                              altOlcutId: item.alt_olcut_id,
+                              sorunTipi: item.sorun_tipi,
+                              kanitKimligi: item.kanit_kimligi,
+                            });
+                            const isIstisna = istisnaMap.get(key)?.aktif;
+                            const isPending = islemYapilanAnahtar === key;
+                            const localizedDesc =
+                              item.sorun_tipi === 'kek_en_eksik'
+                                ? tStress('kek_desc_en_missing')
+                                : tStress('kek_desc_template_missing', {
+                                    count: item.eksik_alan_anahtarlari?.length || 0,
+                                  });
+
+                            return (
+                              <div
+                                key={`${item.alt_olcut_id}-${item.sorun_tipi}-${idx}`}
+                                className={`py-3 flex items-center justify-between gap-4 px-3 rounded-xl transition-colors ${
+                                  isIstisna ? 'bg-emerald-50/50 opacity-75' : 'hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <span className="px-2.5 py-1 rounded-md bg-teal-50 text-teal-700 font-mono font-bold text-xs shrink-0">
+                                    {item.kod}
+                                  </span>
+                                  <span className={`px-2 py-0.5 rounded text-[11px] font-semibold shrink-0 ${
+                                    item.sorun_tipi === 'kek_en_eksik'
+                                      ? 'bg-teal-100 text-teal-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}>
+                                    {item.sorun_tipi === 'kek_en_eksik'
+                                      ? tStress('kek_badge_en_missing')
+                                      : tStress('kek_badge_template_missing')}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-slate-800 truncate" title={localizedDesc}>
+                                      {localizedDesc}
+                                    </p>
+                                    <p className="text-[11px] text-slate-400 truncate mt-0.5" title={item.olcut_adi}>
+                                      {item.olcut_adi}
+                                    </p>
+                                    {item.eksik_alan_anahtarlari && item.eksik_alan_anahtarlari.length > 0 && (
+                                      <div className="flex items-center gap-1 flex-wrap mt-1">
+                                        {item.eksik_alan_anahtarlari.map((alanKey) => (
+                                          <span
+                                            key={alanKey}
+                                            className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200"
+                                          >
+                                            {tStress(`kek_field_${alanKey}`)}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                  {isIstisna && (
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">
+                                      {tStress('exception_accepted')}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {isIstisna ? (
+                                    <button
+                                      disabled={isPending}
+                                      onClick={() => handleToggleIstisna({
+                                        altOlcutId: item.alt_olcut_id,
+                                        sorunTipi: item.sorun_tipi,
+                                        kanitKimligi: item.kanit_kimligi,
+                                        aktif: false,
+                                      })}
+                                      className="text-xs font-semibold text-slate-500 hover:text-slate-800 px-2.5 py-1 rounded-lg hover:bg-slate-200 transition-colors"
+                                    >
+                                      {isPending ? tStress('processing') : tStress('undo')}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      disabled={isPending}
+                                      onClick={() => handleToggleIstisna({
+                                        altOlcutId: item.alt_olcut_id,
+                                        sorunTipi: item.sorun_tipi,
+                                        kanitKimligi: item.kanit_kimligi,
+                                        aktif: true,
+                                      })}
+                                      className="text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shrink-0"
+                                      title={tStress('no_issue_tooltip_kek')}
+                                    >
+                                      <CheckCircle className="w-3.5 h-3.5" />
+                                      {isPending ? tStress('saving') : tStress('no_issue')}
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => {
+                                      setIsStressModalOpen(false);
+                                      router.push(`/olcutler/${item.alt_olcut_id}/kalite-el-kitabi`);
+                                    }}
+                                    className="text-xs font-bold text-teal-700 hover:text-teal-900 flex items-center gap-1 shrink-0 px-2.5 py-1 rounded-lg hover:bg-teal-50"
+                                  >
+                                    {tStress('go_to_kek')} <ChevronRight className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    (() => {
+                      const items = (gosterIstisnalar ? stressResults?.eylemPlaniSorunlari : filtrelenmisSonuc?.eylemPlaniSorunlari) || [];
+                      if (items.length === 0) {
+                        return <div className="p-8 text-center text-slate-400 text-sm">{tStress('tab_ep_empty')}</div>;
+                      }
+                      return (
+                        <div className="divide-y divide-slate-100">
+                          {items.map((item, idx) => {
+                            const key = buildIstisnaAnahtari({
+                              donemId: selectedPeriod?.id || '',
+                              altOlcutId: item.alt_olcut_id,
+                              sorunTipi: item.sorun_tipi,
+                              kanitKimligi: item.kanit_kimligi,
+                            });
+                            const isIstisna = istisnaMap.get(key)?.aktif;
+                            const isPending = islemYapilanAnahtar === key;
+                            const localizedDesc =
+                              item.sorun_tipi === 'eylem_plani_bos'
+                                ? tStress('ep_desc_empty')
+                                : item.sorun_tipi === 'eylem_plani_eksik_sutun'
+                                ? tStress('ep_desc_missing_cols', {
+                                    rowCount: item.eksik_satir_sayisi || 1,
+                                    colCount: item.eksik_sutun_anahtarlari?.length || 0,
+                                  })
+                                : tStress('ep_desc_blank_rows', {
+                                    count: item.bos_satir_sayisi || 1,
+                                  });
+
+                            return (
+                              <div
+                                key={`${item.alt_olcut_id}-${item.sorun_tipi}-${idx}`}
+                                className={`py-3 flex items-center justify-between gap-4 px-3 rounded-xl transition-colors ${
+                                  isIstisna ? 'bg-emerald-50/50 opacity-75' : 'hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="flex items-center gap-3 min-w-0">
+                                  <span className="px-2.5 py-1 rounded-md bg-rose-50 text-rose-700 font-mono font-bold text-xs shrink-0">
+                                    {item.kod}
+                                  </span>
+                                  <span className={`px-2 py-0.5 rounded text-[11px] font-semibold shrink-0 ${
+                                    item.sorun_tipi === 'eylem_plani_bos'
+                                      ? 'bg-red-100 text-red-800'
+                                      : item.sorun_tipi === 'eylem_plani_eksik_sutun'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-slate-200 text-slate-700'
+                                  }`}>
+                                    {item.sorun_tipi === 'eylem_plani_bos'
+                                      ? tStress('ep_badge_empty')
+                                      : item.sorun_tipi === 'eylem_plani_eksik_sutun'
+                                      ? tStress('ep_badge_missing_cols')
+                                      : tStress('ep_badge_blank_rows')}
+                                  </span>
+                                  <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-slate-800 truncate" title={localizedDesc}>
+                                      {localizedDesc}
+                                    </p>
+                                    <p className="text-[11px] text-slate-400 truncate mt-0.5" title={item.olcut_adi}>
+                                      {item.olcut_adi}
+                                    </p>
+                                    {item.eksik_sutun_anahtarlari && item.eksik_sutun_anahtarlari.length > 0 && (
+                                      <div className="flex items-center gap-1 flex-wrap mt-1">
+                                        {item.eksik_sutun_anahtarlari.map((sutunKey) => (
+                                          <span
+                                            key={sutunKey}
+                                            className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-rose-50 text-rose-800 border border-rose-200"
+                                          >
+                                            {tStress(`ep_col_${sutunKey}`)}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                  {isIstisna && (
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 shrink-0">
+                                      {tStress('exception_accepted')}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {isIstisna ? (
+                                    <button
+                                      disabled={isPending}
+                                      onClick={() => handleToggleIstisna({
+                                        altOlcutId: item.alt_olcut_id,
+                                        sorunTipi: item.sorun_tipi,
+                                        kanitKimligi: item.kanit_kimligi,
+                                        aktif: false,
+                                      })}
+                                      className="text-xs font-semibold text-slate-500 hover:text-slate-800 px-2.5 py-1 rounded-lg hover:bg-slate-200 transition-colors"
+                                    >
+                                      {isPending ? tStress('processing') : tStress('undo')}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      disabled={isPending}
+                                      onClick={() => handleToggleIstisna({
+                                        altOlcutId: item.alt_olcut_id,
+                                        sorunTipi: item.sorun_tipi,
+                                        kanitKimligi: item.kanit_kimligi,
+                                        aktif: true,
+                                      })}
+                                      className="text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shrink-0"
+                                      title={tStress('no_issue_tooltip_ep')}
+                                    >
+                                      <CheckCircle className="w-3.5 h-3.5" />
+                                      {isPending ? tStress('saving') : tStress('no_issue')}
+                                    </button>
+                                  )}
+                                  <button
+                                    onClick={() => {
+                                      setIsStressModalOpen(false);
+                                      router.push(`/olcutler/${item.alt_olcut_id}/iyilestirme`);
+                                    }}
+                                    className="text-xs font-bold text-rose-700 hover:text-rose-900 flex items-center gap-1 shrink-0 px-2.5 py-1 rounded-lg hover:bg-rose-50"
+                                  >
+                                    {tStress('go_to_iyilestirme')} <ChevronRight className="w-3.5 h-3.5" />
                                   </button>
                                 </div>
                               </div>

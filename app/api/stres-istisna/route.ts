@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { cookies } from 'next/headers';
 import { createServerClient } from '@supabase/ssr';
 import { createClient } from '@supabase/supabase-js';
-import { buildIstisnaAnahtari, StresIstisnaKaydi } from '@/lib/stresIstisnaService';
+import { buildIstisnaAnahtari, resolveStresIstisnaTabloAdi, StresIstisnaKaydi } from '@/lib/stresIstisnaService';
 import { getAssignedLetter } from '@/lib/utils';
 
 export async function GET(request: Request) {
@@ -263,7 +263,7 @@ export async function POST(request: Request) {
     const { error: insertError } = await supabaseAdmin.from('system_islem_loglari').insert({
       user_id: user.id,
       islem_tipi: 'STRES_ISTISNA',
-      tablo_adi: 'ozdegerlendirme_raporlari',
+      tablo_adi: resolveStresIstisnaTabloAdi(sorun_tipi),
       kayit_id: String(alt_olcut_id),
       yeni_veri: recordPayload,
     });

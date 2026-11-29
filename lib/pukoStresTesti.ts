@@ -22,6 +22,58 @@ export const ASAMA_ISIMLERI: Record<string, string> = {
   odr_tablosu: 'ÖDR Kanıt Tablosu',
 };
 
+// Kalite El Kitabı zorunlu şablon alanları (uluslararasi_paydaslar isteğe bağlı olduğu için hariçtir)
+export const KALITE_EL_KITABI_ZORUNLU_ALANLAR = [
+  'aciklama_metni',
+  'sorumlu_birim',
+  'ilk_planlama_tarihi',
+  'ic_paydaslar',
+  'dis_paydaslar',
+  'uygulama_alanlari',
+  'izleme_mekanizmalari',
+  'performans_gostergeleri',
+  'degerlendirme_iyilestirme_tarihi',
+  'bgs_yeri',
+] as const;
+export type KaliteElKitabiZorunluAlan = typeof KALITE_EL_KITABI_ZORUNLU_ALANLAR[number];
+
+export const KALITE_EL_KITABI_ALAN_ETIKETLERI: Record<KaliteElKitabiZorunluAlan, string> = {
+  aciklama_metni: 'Açıklama Metni (TR)',
+  sorumlu_birim: 'Sorumlu Birim',
+  ilk_planlama_tarihi: 'İlk Planlama Tarihi',
+  ic_paydaslar: 'İç Paydaşlar',
+  dis_paydaslar: 'Dış Paydaşlar',
+  uygulama_alanlari: 'Uygulama Alanları',
+  izleme_mekanizmalari: 'İzleme Mekanizmaları',
+  performans_gostergeleri: 'Performans Göstergeleri',
+  degerlendirme_iyilestirme_tarihi: 'Değerlendirme ve İyileştirme Tarihi',
+  bgs_yeri: 'BGS Yeri',
+};
+
+// Takvimli Eylem Planı zorunlu 8 arayüz sütunu
+export const EYLEM_PLANI_SUTUNLARI = [
+  'iyilestirme_alani',
+  'bulgular',
+  'eylem_faaliyet',
+  'sorumlu',
+  'takvim',
+  'basari_gostergesi',
+  'riskler',
+  'izleme_durumu',
+] as const;
+export type EylemPlaniSutun = typeof EYLEM_PLANI_SUTUNLARI[number];
+
+export const EYLEM_PLANI_SUTUN_ETIKETLERI: Record<EylemPlaniSutun, string> = {
+  iyilestirme_alani: 'İyileştirme Alanı',
+  bulgular: 'Bulgular',
+  eylem_faaliyet: 'Eylem / Faaliyet',
+  sorumlu: 'Sorumlu',
+  takvim: 'Takvim',
+  basari_gostergesi: 'Başarı Göstergesi',
+  riskler: 'Riskler',
+  izleme_durumu: 'İzleme Durumu',
+};
+
 export interface KanitDosyasi {
   name?: string;
   url?: string;
@@ -59,6 +111,45 @@ export interface AltOlcut {
   id: number | string;
   kod: string;
   olcut_adi: string;
+  kalite_el_kitabi?: Record<string, any> | null;
+}
+
+export interface EylemPlaniKayit {
+  id?: number | string;
+  alt_olcut_id: number | string;
+  donem_id?: string | null;
+  iyilestirme_alani?: string | null;
+  bulgular?: string | null;
+  eylem_faaliyet?: string | null;
+  sorumlu?: string | null;
+  takvim?: string | null;
+  basari_gostergesi?: string | null;
+  riskler?: string | null;
+  izleme_durumu?: string | null;
+}
+
+export interface KaliteElKitabiSorunu {
+  alt_olcut_id: number | string;
+  kod: string;
+  olcut_adi: string;
+  sorun_tipi: 'kek_en_eksik' | 'kek_sablon_eksik';
+  kanit_kimligi: string;
+  aciklama: string;
+  eksik_alanlar?: string[];
+  eksik_alan_anahtarlari?: KaliteElKitabiZorunluAlan[];
+}
+
+export interface EylemPlaniSorunu {
+  alt_olcut_id: number | string;
+  kod: string;
+  olcut_adi: string;
+  sorun_tipi: 'eylem_plani_bos' | 'eylem_plani_eksik_sutun' | 'eylem_plani_bos_satir';
+  kanit_kimligi: string;
+  aciklama: string;
+  eksik_sutunlar?: string[];
+  eksik_sutun_anahtarlari?: EylemPlaniSutun[];
+  eksik_satir_sayisi?: number;
+  bos_satir_sayisi?: number;
 }
 
 export interface OdrAlinmamisOlcut {
@@ -102,7 +193,29 @@ export interface StresTestiSonucu {
   asamadaVarOdrdeYok: AsamadaVarOdrdeYokKanit[];
   bosAsamalar: BosAsama[];
   ingilizceOdrSorunlari: IngilizceOdrSorunu[];
+  kaliteElKitabiSorunlari: KaliteElKitabiSorunu[];
+  eylemPlaniSorunlari: EylemPlaniSorunu[];
   toplamSorun: number;
+}
+
+/**
+ * Düz metin / textarea alanlarının boş, yalnızca boş HTML etiketinden veya yalnızca tire/noktalamadan
+ * oluşup oluşmadığını belirler. Medya etiketlerine istisna tanımaz.
+ */
+export function isTextMissingOrDash(val: unknown): boolean {
+  if (val === null || val === undefined) return true;
+  const raw = typeof val === 'string' ? val : String(val);
+  const cleaned = raw
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&ndash;|&#8211;|&mdash;|&#8212;/gi, '-')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length === 0) return true;
+  if (/^[-._—–\u2010-\u2015\u2212]+$/.test(cleaned)) return true;
+  return false;
 }
 
 /**
@@ -460,8 +573,9 @@ export function calistirPukoStresTesti(params: {
   altOlcutler: AltOlcut[];
   pukoListesi: PukoKayit[];
   odrListesi: OdrKayit[];
+  eylemListesi?: EylemPlaniKayit[];
 }): StresTestiSonucu {
-  const { altOlcutler, pukoListesi, odrListesi } = params;
+  const { altOlcutler, pukoListesi, odrListesi, eylemListesi } = params;
 
   const odrMap = new Map<string, OdrKayit>();
   odrListesi.forEach(odr => {
@@ -477,10 +591,24 @@ export function calistirPukoStresTesti(params: {
     pukoByOlcut.get(key)!.push(p);
   });
 
+  const hasEylemListesi = Array.isArray(eylemListesi);
+  const eylemByOlcut = new Map<string, EylemPlaniKayit[]>();
+  if (hasEylemListesi) {
+    eylemListesi.forEach(e => {
+      const key = String(e.alt_olcut_id);
+      if (!eylemByOlcut.has(key)) {
+        eylemByOlcut.set(key, []);
+      }
+      eylemByOlcut.get(key)!.push(e);
+    });
+  }
+
   const odrAlinmamisOlcutler: OdrAlinmamisOlcut[] = [];
   const asamadaVarOdrdeYok: AsamadaVarOdrdeYokKanit[] = [];
   const bosAsamalar: BosAsama[] = [];
   const ingilizceOdrSorunlari: IngilizceOdrSorunu[] = [];
+  const kaliteElKitabiSorunlari: KaliteElKitabiSorunu[] = [];
+  const eylemPlaniSorunlari: EylemPlaniSorunu[] = [];
 
   altOlcutler.forEach(olcut => {
     const key = String(olcut.id);
@@ -672,6 +800,120 @@ export function calistirPukoStresTesti(params: {
       });
       ingilizceOdrSorunlari.push(...enIssues);
     }
+
+    // 4. Kalite El Kitabı Kontrolleri (yalnızca kalite_el_kitabi alanı sorgulanıp gönderildiyse çalışır;
+    //    uluslararasi_paydaslar isteğe bağlı olduğundan kesinlikle hariç tutulur)
+    if (olcut.kalite_el_kitabi !== undefined) {
+      const kekObj: Record<string, any> =
+        olcut.kalite_el_kitabi &&
+        typeof olcut.kalite_el_kitabi === 'object' &&
+        !Array.isArray(olcut.kalite_el_kitabi)
+          ? olcut.kalite_el_kitabi
+          : {};
+
+      // 4a. İngilizce Açıklama (aciklama_metni_en)
+      if (isTextMissingOrDash(kekObj.aciklama_metni_en)) {
+        kaliteElKitabiSorunlari.push({
+          alt_olcut_id: olcut.id,
+          kod: olcut.kod,
+          olcut_adi: olcut.olcut_adi,
+          sorun_tipi: 'kek_en_eksik',
+          kanit_kimligi: 'aciklama_metni_en',
+          aciklama: 'Kalite El Kitabı İngilizce açıklama metni (aciklama_metni_en) girilmemiş veya boş bırakılmıştır.',
+        });
+      }
+
+      // 4b. 10 Zorunlu Şablon Alanı (uluslararasi_paydaslar hariç)
+      const eksikAlanAnahtarlari = KALITE_EL_KITABI_ZORUNLU_ALANLAR.filter(alan =>
+        isTextMissingOrDash(kekObj[alan])
+      );
+      if (eksikAlanAnahtarlari.length > 0) {
+        const eksikAlanlar = eksikAlanAnahtarlari.map(alan => KALITE_EL_KITABI_ALAN_ETIKETLERI[alan]);
+        const kanitKimligi = [...eksikAlanAnahtarlari].sort().join('__');
+        kaliteElKitabiSorunlari.push({
+          alt_olcut_id: olcut.id,
+          kod: olcut.kod,
+          olcut_adi: olcut.olcut_adi,
+          sorun_tipi: 'kek_sablon_eksik',
+          kanit_kimligi: kanitKimligi,
+          aciklama: `Kalite El Kitabı şablonunda ${eksikAlanlar.length} zorunlu alan eksik: ${eksikAlanlar.join(', ')}.`,
+          eksik_alanlar: eksikAlanlar,
+          eksik_alan_anahtarlari: eksikAlanAnahtarlari,
+        });
+      }
+    }
+
+    // 5. Takvimli Eylem Planı Kontrolleri (yalnızca eylemListesi dizi olarak gönderildiyse çalışır;
+    //    risk_analizi isteğe bağlı olduğundan kesinlikle hariç tutulur)
+    if (hasEylemListesi) {
+      const eylemSatirlari = eylemByOlcut.get(key) || [];
+      const isTamamenBosSatir = (row: EylemPlaniKayit) =>
+        EYLEM_PLANI_SUTUNLARI.every(col => isTextMissingOrDash(row[col]));
+      const isCekirdekBosSatir = (row: EylemPlaniKayit) =>
+        isTextMissingOrDash(row.iyilestirme_alani) && isTextMissingOrDash(row.eylem_faaliyet);
+
+      if (eylemSatirlari.length === 0 || eylemSatirlari.every(isCekirdekBosSatir)) {
+        eylemPlaniSorunlari.push({
+          alt_olcut_id: olcut.id,
+          kod: olcut.kod,
+          olcut_adi: olcut.olcut_adi,
+          sorun_tipi: 'eylem_plani_bos',
+          kanit_kimligi: 'genel',
+          aciklama:
+            eylemSatirlari.length === 0
+              ? 'Takvimli Eylem Planı tablosunda seçili dönem için hiç kayıt bulunmamaktadır.'
+              : 'Takvimli Eylem Planı tablosunda İyileştirme Alanı ve Eylem/Faaliyet bilgisi dolu geçerli bir satır bulunmamaktadır.',
+        });
+      } else {
+        const tamamenBosSatirlar = eylemSatirlari.filter(isTamamenBosSatir);
+        const aktifSatirlar = eylemSatirlari.filter(row => !isTamamenBosSatir(row));
+
+        const eksikSutunSet = new Set<EylemPlaniSutun>();
+        let eksikSatirSayisi = 0;
+
+        aktifSatirlar.forEach(row => {
+          let rowHasMissing = false;
+          EYLEM_PLANI_SUTUNLARI.forEach(col => {
+            if (isTextMissingOrDash(row[col])) {
+              eksikSutunSet.add(col);
+              rowHasMissing = true;
+            }
+          });
+          if (rowHasMissing) {
+            eksikSatirSayisi++;
+          }
+        });
+
+        if (eksikSutunSet.size > 0) {
+          const eksikSutunAnahtarlari = EYLEM_PLANI_SUTUNLARI.filter(col => eksikSutunSet.has(col));
+          const eksikSutunlar = eksikSutunAnahtarlari.map(col => EYLEM_PLANI_SUTUN_ETIKETLERI[col]);
+          const kanitKimligi = [...eksikSutunAnahtarlari].sort().join('__');
+          eylemPlaniSorunlari.push({
+            alt_olcut_id: olcut.id,
+            kod: olcut.kod,
+            olcut_adi: olcut.olcut_adi,
+            sorun_tipi: 'eylem_plani_eksik_sutun',
+            kanit_kimligi: kanitKimligi,
+            aciklama: `Takvimli Eylem Planında ${eksikSatirSayisi} satırda eksik sütun var: ${eksikSutunlar.join(', ')}.`,
+            eksik_sutunlar: eksikSutunlar,
+            eksik_sutun_anahtarlari: eksikSutunAnahtarlari,
+            eksik_satir_sayisi: eksikSatirSayisi,
+          });
+        }
+
+        if (tamamenBosSatirlar.length > 0) {
+          eylemPlaniSorunlari.push({
+            alt_olcut_id: olcut.id,
+            kod: olcut.kod,
+            olcut_adi: olcut.olcut_adi,
+            sorun_tipi: 'eylem_plani_bos_satir',
+            kanit_kimligi: `bos_satir_${tamamenBosSatirlar.length}`,
+            aciklama: `Takvimli Eylem Planında dolu kayıtların yanında fazladan bırakılmış ${tamamenBosSatirlar.length} tamamen boş satır bulunmaktadır.`,
+            bos_satir_sayisi: tamamenBosSatirlar.length,
+          });
+        }
+      }
+    }
   });
 
   return {
@@ -679,7 +921,14 @@ export function calistirPukoStresTesti(params: {
     asamadaVarOdrdeYok,
     bosAsamalar,
     ingilizceOdrSorunlari,
-    toplamSorun: odrAlinmamisOlcutler.length + asamadaVarOdrdeYok.length + ingilizceOdrSorunlari.length,
+    kaliteElKitabiSorunlari,
+    eylemPlaniSorunlari,
+    toplamSorun:
+      odrAlinmamisOlcutler.length +
+      asamadaVarOdrdeYok.length +
+      ingilizceOdrSorunlari.length +
+      kaliteElKitabiSorunlari.length +
+      eylemPlaniSorunlari.length,
   };
 }
 

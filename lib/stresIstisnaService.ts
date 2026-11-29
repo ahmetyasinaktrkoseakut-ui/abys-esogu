@@ -13,6 +13,13 @@ export interface StresIstisnaKaydi {
   tarih?: string;
 }
 
+export function resolveStresIstisnaTabloAdi(sorunTipi: string): string {
+  const tip = String(sorunTipi || '').trim().toLowerCase();
+  if (tip.startsWith('kek_')) return 'alt_olcutler';
+  if (tip.startsWith('eylem_plani_')) return 'eylem_planlari';
+  return 'ozdegerlendirme_raporlari';
+}
+
 /**
  * Kararlı ve benzersiz istisna anahtarı üretir:
  * ${donem_id}_${alt_olcut_id}_${sorun_tipi}_${kanit_kimligi}
@@ -181,7 +188,7 @@ export async function kaydetStresIstisna(params: {
   const { error } = await supabase.from('system_islem_loglari').insert({
     user_id: finalUserId || null,
     islem_tipi: 'STRES_ISTISNA',
-    tablo_adi: 'ozdegerlendirme_raporlari',
+    tablo_adi: resolveStresIstisnaTabloAdi(sorunTipi),
     kayit_id: String(altOlcutId),
     yeni_veri: recordPayload,
   });
@@ -207,13 +214,15 @@ export function filtreleStresSonuclari(params: {
     odrAlinmamis: number;
     asamadaVarOdrdeYok: number;
     ingilizceOdr: number;
+    kaliteElKitabi: number;
+    eylemPlani: number;
     toplamIstisna: number;
   };
 } {
   const { sonuc, istisnaMap, donemId } = params;
 
   let istisnaliOdr = 0;
-  const temizOdr = sonuc.odrAlinmamisOlcutler.filter(item => {
+  const temizOdr = (sonuc.odrAlinmamisOlcutler || []).filter(item => {
     const key = buildIstisnaAnahtari({
       donemId,
       altOlcutId: item.alt_olcut_id,
@@ -229,7 +238,7 @@ export function filtreleStresSonuclari(params: {
   });
 
   let istisnaliKanit = 0;
-  const temizKanit = sonuc.asamadaVarOdrdeYok.filter(item => {
+  const temizKanit = (sonuc.asamadaVarOdrdeYok || []).filter(item => {
     const key = buildIstisnaAnahtari({
       donemId,
       altOlcutId: item.alt_olcut_id,
@@ -245,7 +254,7 @@ export function filtreleStresSonuclari(params: {
   });
 
   let istisnaliIngilizce = 0;
-  const temizIngilizce = sonuc.ingilizceOdrSorunlari.filter(item => {
+  const temizIngilizce = (sonuc.ingilizceOdrSorunlari || []).filter(item => {
     const key = buildIstisnaAnahtari({
       donemId,
       altOlcutId: item.alt_olcut_id,
@@ -260,12 +269,51 @@ export function filtreleStresSonuclari(params: {
     return true;
   });
 
+  let istisnaliKaliteElKitabi = 0;
+  const temizKaliteElKitabi = (sonuc.kaliteElKitabiSorunlari || []).filter(item => {
+    const key = buildIstisnaAnahtari({
+      donemId,
+      altOlcutId: item.alt_olcut_id,
+      sorunTipi: item.sorun_tipi,
+      kanitKimligi: item.kanit_kimligi || 'genel',
+    });
+    const istisna = istisnaMap.get(key);
+    if (istisna && istisna.aktif) {
+      istisnaliKaliteElKitabi++;
+      return false;
+    }
+    return true;
+  });
+
+  let istisnaliEylemPlani = 0;
+  const temizEylemPlani = (sonuc.eylemPlaniSorunlari || []).filter(item => {
+    const key = buildIstisnaAnahtari({
+      donemId,
+      altOlcutId: item.alt_olcut_id,
+      sorunTipi: item.sorun_tipi,
+      kanitKimligi: item.kanit_kimligi || 'genel',
+    });
+    const istisna = istisnaMap.get(key);
+    if (istisna && istisna.aktif) {
+      istisnaliEylemPlani++;
+      return false;
+    }
+    return true;
+  });
+
   const filtrelenmisSonuc: StresTestiSonucu = {
     odrAlinmamisOlcutler: temizOdr,
     asamadaVarOdrdeYok: temizKanit,
     bosAsamalar: sonuc.bosAsamalar || [],
     ingilizceOdrSorunlari: temizIngilizce,
-    toplamSorun: temizOdr.length + temizKanit.length + temizIngilizce.length,
+    kaliteElKitabiSorunlari: temizKaliteElKitabi,
+    eylemPlaniSorunlari: temizEylemPlani,
+    toplamSorun:
+      temizOdr.length +
+      temizKanit.length +
+      temizIngilizce.length +
+      temizKaliteElKitabi.length +
+      temizEylemPlani.length,
   };
 
   return {
@@ -274,7 +322,14 @@ export function filtreleStresSonuclari(params: {
       odrAlinmamis: istisnaliOdr,
       asamadaVarOdrdeYok: istisnaliKanit,
       ingilizceOdr: istisnaliIngilizce,
-      toplamIstisna: istisnaliOdr + istisnaliKanit + istisnaliIngilizce,
+      kaliteElKitabi: istisnaliKaliteElKitabi,
+      eylemPlani: istisnaliEylemPlani,
+      toplamIstisna:
+        istisnaliOdr +
+        istisnaliKanit +
+        istisnaliIngilizce +
+        istisnaliKaliteElKitabi +
+        istisnaliEylemPlani,
     },
   };
 }

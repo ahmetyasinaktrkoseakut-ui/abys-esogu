@@ -758,5 +758,27 @@
     "reject_success": "Report rejected and notifications updated.",
     "reject_error": "An error occurred while rejecting.",
     "approve_confirm": "Are you sure you want to approve this report?"
+  },
+  "EvidenceRename": {
+    "button_label": "Rename",
+    "modal_title": "Rename Evidence File",
+    "modal_subtitle": "The storage file and link remain unchanged; only the display name is updated.",
+    "current_name": "Current Name",
+    "new_name_label": "New Evidence Name",
+    "new_name_placeholder": "e.g., Student_Feedback_Survey_Results",
+    "extension_locked_hint": "Real file extension is locked; custom extensions or \\ / : * ? \" < > | are not allowed.",
+    "extensionless_hint": "This file is stored without an extension; the name will remain extensionless.",
+    "instant_sync_note": "Updates PDCA stages, SER evidence table, and Drive immediately; no separate page save is needed and approval status stays unchanged.",
+    "invalid_target": "This evidence cannot be renamed because its storage target could not be verified.",
+    "save_error": "Failed to update evidence name.",
+    "network_error": "Network error occurred while updating. Please try again.",
+    "resynced_from_db": "Synchronized latest name from server: {name}",
+    "success_with_drive": "Evidence renamed and synced to Google Drive: {name}",
+    "success_drive_deferred": "Evidence renamed in system: {name} (Google Drive will sync on next UniPUKÖ export).",
+    "success_drive_ambiguous": "Renamed in system ({name}), but Drive file was left untouched due to multiple matching legacy files.",
+    "success_db_only": "Evidence renamed: {name}",
+    "cancel": "Cancel",
+    "saving": "Updating...",
+    "save_button": "Update Name"
   }
 }

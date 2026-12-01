@@ -2,7 +2,7 @@
 
 import { useState, useEffect, use, useRef, useCallback } from 'react';
 import { supabase } from '@/lib/supabase/client';
-import { Loader2, Info, FileSignature, FileText, CheckCircle2, CheckCircle, FileSearch, Download, Save, Plus, Link as LinkIcon , AlertTriangle, X, ShieldAlert } from 'lucide-react';
+import { Loader2, Info, FileSignature, FileText, CheckCircle2, CheckCircle, FileSearch, Download, Save, Plus, Link as LinkIcon , AlertTriangle, X, ShieldAlert, FilePenLine } from 'lucide-react';
 import { degerlendirTekOdr, isHtmlContentEmpty, TekOdrDegerlendirmeSonucu } from '@/lib/pukoStresTesti';
 import {
   getirStresIstisnalari,
@@ -18,6 +18,8 @@ import { usePeriod } from '@/contexts/PeriodContext';
 import RichTextEditor, { RichTextEditorRef } from '@/components/RichTextEditor';
 import { validateFileSize, getAssignedLetter, toProxyStorageUrl, sanitizeReportHtmlLinks } from '@/lib/utils';
 import { validateUploadedFile } from '@/lib/fileValidation';
+import { applyRenameToEvidenceArray, resolveItemStorageTarget } from '@/lib/kanitAdlandirma';
+import KanitAdlandirModal from '@/components/KanitAdlandirModal';
 
 interface OzdegerlendirmeRaporuClientProps {
   params: Promise<{ id: string }>;
@@ -61,10 +63,12 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
   const [rawStressCheck, setRawStressCheck] = useState<TekOdrDegerlendirmeSonucu | null>(null);
   const [newEvidenceName, setNewEvidenceName] = useState('');
   const [isUploadingInText, setIsUploadingInText] = useState(false);
+  const [renameTargetDoc, setRenameTargetDoc] = useState<any>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const t = useTranslations('SelfEvaluation');
   const tPhase = useTranslations('Phase');
+  const tRename = useTranslations('EvidenceRename');
   const locale = useLocale();
   const router = useRouter();
   const { selectedPeriod } = usePeriod();
@@ -1099,15 +1103,32 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
                             Kanıt {idx + 1}
                           </td>
                           <td className="py-3 px-4">
-                            <a 
-                              href={toProxyStorageUrl(doc.url, '') || doc.url} 
-                              target="_blank" 
-                              rel="noopener noreferrer" 
-                              className="text-slate-700 hover:text-blue-600 font-medium flex items-center gap-2"
-                            >
-                              <LinkIcon className="w-4 h-4 text-slate-400" />
-                              : ({doc.name})
-                            </a>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <a 
+                                href={toProxyStorageUrl(doc.url, '') || doc.url} 
+                                target="_blank" 
+                                rel="noopener noreferrer" 
+                                className="text-slate-700 hover:text-blue-600 font-medium flex items-center gap-2"
+                              >
+                                <LinkIcon className="w-4 h-4 text-slate-400" />
+                                : ({doc.name})
+                              </a>
+                              {(!isReadOnly &&
+                                !isObserver &&
+                                selectedPeriod?.is_active !== false &&
+                                selectedPeriod?.is_sealed !== true &&
+                                Boolean(resolveItemStorageTarget(doc))) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setRenameTargetDoc(doc)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors"
+                                  title={tRename('button_label')}
+                                >
+                                  <FilePenLine className="w-3 h-3" />
+                                  {tRename('button_label')}
+                                </button>
+                              )}
+                            </div>
                             {doc.size && <span className="text-xs text-slate-400 block mt-1">{doc.size} KB</span>}
                           </td>
                           <td className="py-3 px-4 text-center">
@@ -1372,6 +1393,19 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
             </div>
           </div>
         </div>
+      )}
+
+      {selectedPeriod?.id && (
+        <KanitAdlandirModal
+          isOpen={Boolean(renameTargetDoc)}
+          onClose={() => setRenameTargetDoc(null)}
+          donemId={String(selectedPeriod.id)}
+          altOlcutId={resolvedParams.id}
+          evidenceItem={renameTargetDoc}
+          onRenamed={({ storageKey, newName }) => {
+            setKanitlar(prev => applyRenameToEvidenceArray(prev, storageKey, newName).updatedItems);
+          }}
+        />
       )}
 
     </div>

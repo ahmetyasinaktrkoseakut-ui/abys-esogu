@@ -8,7 +8,13 @@ import {
   CriterionFormInput,
   ResolvedEvidenceItem,
 } from '@/lib/uni-puko/docx-generator';
-import { UniPukoDriveManager, PukoStageKey, detectStageFromUrl } from '@/lib/uni-puko/drive-service';
+import {
+  UniPukoDriveManager,
+  PukoStageKey,
+  detectStageFromUrl,
+  DriveAmbiguousMatchError,
+} from '@/lib/uni-puko/drive-service';
+import { resolveItemStorageTarget } from '@/lib/kanitAdlandirma';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -134,6 +140,7 @@ async function handleExport(request: NextRequest) {
       { data: eylemPlanlari, error: eylemErr },
       { data: atamalar, error: atamaErr },
       { data: profiller, error: profillerErr },
+      { data: dosyaYetkileri, error: dosyaYetkiErr },
     ] = await Promise.all([
       supabaseAdmin
         .from('alt_olcutler')
@@ -168,6 +175,11 @@ async function handleExport(request: NextRequest) {
         .eq('donem_id', activePeriod.id)
         .in('alt_olcut_id', targetAltOlcutIds),
       supabaseAdmin.from('profiller').select('id, ad_soyad'),
+      supabaseAdmin
+        .from('dosya_yetkilendirmeleri')
+        .select('bucket, storage_path, alt_olcut_id, metadata')
+        .eq('donem_id', activePeriod.id)
+        .in('alt_olcut_id', targetAltOlcutIds),
     ]);
 
     if (altOlcutErr) {
@@ -185,6 +197,21 @@ async function handleExport(request: NextRequest) {
     if (profillerErr) {
       throw new Error(`Sorumlu profil bilgileri çekilemedi: ${profillerErr.message}`);
     }
+    if (dosyaYetkiErr) {
+      throw new Error(`Dosya yetkilendirme metadata bilgileri çekilemedi: ${dosyaYetkiErr.message}`);
+    }
+
+    const authMetaByStorageKey = new Map<string, { displayName?: string; version?: number }>();
+    (dosyaYetkileri || []).forEach((dy: any) => {
+      if (!dy?.bucket || !dy?.storage_path) return;
+      const meta = dy.metadata && typeof dy.metadata === 'object' ? dy.metadata : {};
+      const disp = typeof meta.display_name === 'string' && meta.display_name.trim() ? meta.display_name.trim() : undefined;
+      const rawVer = meta.display_name_version;
+      const ver = typeof rawVer === 'number' ? rawVer : rawVer && /^\d+$/.test(String(rawVer)) ? Number(rawVer) : undefined;
+      if (disp || ver) {
+        authMetaByStorageKey.set(`${dy.bucket}/${dy.storage_path}`, { displayName: disp, version: ver });
+      }
+    });
 
     const profilMap = new Map<string, string>();
     (profiller || []).forEach(p => {
@@ -244,14 +271,20 @@ async function handleExport(request: NextRequest) {
         const items: ResolvedEvidenceItem[] = [];
         for (let i = 0; i < rawList.length; i++) {
           const item = rawList[i];
-          const rawUrl = item?.url || '';
+          const target = resolveItemStorageTarget(item);
+          const rawUrl =
+            item?.url ||
+            item?.dosya_url ||
+            (target ? `/api/storage/${target.bucket}/${target.encodedFilePath}` : '');
           const assignedNo = stageEvidenceCounter++;
-          const name = item?.name || `Kanıt ${assignedNo}`;
+          const authMeta = target ? authMetaByStorageKey.get(target.storageKey) : undefined;
+          const name = authMeta?.displayName || item?.name || `Kanıt ${assignedNo}`;
           const driveUrl = await driveManager.resolveEvidenceDriveUrl({
             rawUrl,
             displayName: name,
             iaaKodu,
             stage,
+            expectedVersion: authMeta?.version,
           });
           items.push({
             no: assignedNo,
@@ -274,15 +307,21 @@ async function handleExport(request: NextRequest) {
       const odrKanitlar: ResolvedEvidenceItem[] = [];
       for (let i = 0; i < odrKanitlarRaw.length; i++) {
         const k = odrKanitlarRaw[i];
-        const rawUrl = k?.url || '';
+        const target = resolveItemStorageTarget(k);
+        const rawUrl =
+          k?.url ||
+          k?.dosya_url ||
+          (target ? `/api/storage/${target.bucket}/${target.encodedFilePath}` : '');
         const assignedNo = i + 1;
-        const name = k?.name || `Kanıt ${assignedNo}`;
+        const authMeta = target ? authMetaByStorageKey.get(target.storageKey) : undefined;
+        const name = authMeta?.displayName || k?.name || `Kanıt ${assignedNo}`;
         const detectedStage = detectStageFromUrl(rawUrl, 'odr');
         const driveUrl = await driveManager.resolveEvidenceDriveUrl({
           rawUrl,
           displayName: name,
           iaaKodu,
           stage: detectedStage,
+          expectedVersion: authMeta?.version,
         });
         odrKanitlar.push({
           no: assignedNo,
@@ -331,6 +370,20 @@ async function handleExport(request: NextRequest) {
       };
     };
 
+    const buildWarningHeaders = (): Record<string, string> => {
+      if (driveManager.warnings.length === 0) return {};
+      const payload = encodeURIComponent(
+        JSON.stringify({
+          count: driveManager.warnings.length,
+          items: driveManager.warnings.slice(0, 5),
+        })
+      );
+      return {
+        'X-UniPuko-Drive-Warnings': payload,
+        'Access-Control-Expose-Headers': 'X-UniPuko-Drive-Warnings',
+      };
+    };
+
     // Tekil İndirme Modu
     if (altOlcutIdParam && !isAll) {
       const singleInput = await buildFormInputForOdr(approvedOdrs[0]);
@@ -343,6 +396,7 @@ async function handleExport(request: NextRequest) {
           'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           'Content-Disposition': `attachment; filename="${fileName}"`,
           'Cache-Control': 'no-store',
+          ...buildWarningHeaders(),
         },
       });
     }
@@ -369,10 +423,23 @@ async function handleExport(request: NextRequest) {
         'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'Content-Disposition': `attachment; filename="${mergedFileName}"`,
         'Cache-Control': 'no-store',
+        ...buildWarningHeaders(),
       },
     });
   } catch (err: any) {
     console.error('Uni PUKO export error:', err);
+    if (err instanceof DriveAmbiguousMatchError) {
+      return NextResponse.json(
+        {
+          error: err.message,
+          code: 'DRIVE_AMBIGUOUS_MATCH',
+          iaaKodu: err.iaaKodu,
+          stage: err.stage,
+          candidates: err.candidates,
+        },
+        { status: 409 }
+      );
+    }
     return NextResponse.json(
       { error: err?.message || 'PUKÖ Kontrol Formu oluşturulurken bir hata meydana geldi.' },
       { status: 500 }

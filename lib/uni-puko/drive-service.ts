@@ -1,8 +1,42 @@
 import { google, drive_v3 } from 'googleapis';
 import { Readable } from 'stream';
 import { SupabaseClient } from '@supabase/supabase-js';
+import { buildDriveFileName } from '@/lib/kanitAdlandirma';
 
 export type PukoStageKey = 'planlama' | 'uygulama' | 'kontrol' | 'onlem' | 'odr';
+
+export interface DriveSelfHealWarning {
+  iaaKodu: string;
+  stage: PukoStageKey;
+  fileId: string;
+  currentDriveName: string;
+  expectedName: string;
+  error: string;
+}
+
+export class DriveAmbiguousMatchError extends Error {
+  public readonly iaaKodu: string;
+  public readonly stage: PukoStageKey;
+  public readonly reason: 'multiple_storage_key_matches' | 'multiple_legacy_name_matches';
+  public readonly candidates: Array<{ id: string; name: string }>;
+
+  constructor(params: {
+    iaaKodu: string;
+    stage: PukoStageKey;
+    reason: 'multiple_storage_key_matches' | 'multiple_legacy_name_matches';
+    candidates: Array<{ id: string; name: string }>;
+  }) {
+    const names = params.candidates.map(c => `${c.name} (${c.id})`).join(', ');
+    super(
+      `Google Drive klasöründe belirsiz eşleşme tespit edildi (${params.iaaKodu} / ${params.stage} — ${params.reason}): ${names}`
+    );
+    this.name = 'DriveAmbiguousMatchError';
+    this.iaaKodu = params.iaaKodu;
+    this.stage = params.stage;
+    this.reason = params.reason;
+    this.candidates = params.candidates;
+  }
+}
 
 const STAGE_FOLDER_NAMES: Record<PukoStageKey, string> = {
   planlama: '1_Planlama',
@@ -77,6 +111,55 @@ interface DriveFolderFileEntry {
   name: string;
   size: number;
   storageKey?: string;
+  displayNameVersion?: number;
+}
+
+export type DriveMatchResult =
+  | { status: 'matched'; file: DriveFolderFileEntry; matchType: 'storage_key' | 'legacy_unique_name' }
+  | { status: 'not_found' }
+  | {
+      status: 'ambiguous';
+      reason: 'multiple_storage_key_matches' | 'multiple_legacy_name_matches';
+      candidates: Array<{ id: string; name: string }>;
+    };
+
+export function findDriveEvidenceMatch(
+  existingFiles: DriveFolderFileEntry[],
+  storageKey: string,
+  storageFileName: string
+): DriveMatchResult {
+  const nonEmpty = (existingFiles || []).filter(f => f.size > 0);
+
+  const storageKeyMatches = nonEmpty.filter(f => f.storageKey === storageKey);
+  if (storageKeyMatches.length === 1) {
+    return { status: 'matched', file: storageKeyMatches[0], matchType: 'storage_key' };
+  }
+  if (storageKeyMatches.length > 1) {
+    return {
+      status: 'ambiguous',
+      reason: 'multiple_storage_key_matches',
+      candidates: storageKeyMatches.map(f => ({ id: f.id, name: f.name })),
+    };
+  }
+
+  const normalizedBasename = (storageFileName || '').trim().toLowerCase();
+  if (normalizedBasename) {
+    const legacyMatches = nonEmpty.filter(
+      f => !f.storageKey && f.name.trim().toLowerCase() === normalizedBasename
+    );
+    if (legacyMatches.length === 1) {
+      return { status: 'matched', file: legacyMatches[0], matchType: 'legacy_unique_name' };
+    }
+    if (legacyMatches.length > 1) {
+      return {
+        status: 'ambiguous',
+        reason: 'multiple_legacy_name_matches',
+        candidates: legacyMatches.map(f => ({ id: f.id, name: f.name })),
+      };
+    }
+  }
+
+  return { status: 'not_found' };
 }
 
 export class UniPukoDriveManager {
@@ -88,11 +171,17 @@ export class UniPukoDriveManager {
   private resolvedUrlCache = new Map<string, string>(); // stage::storageKey -> driveFileUrl
   private rootOwnerEmail: string | null = null;
   private rootOwnerPermissionId: string | null = null;
+  public warnings: DriveSelfHealWarning[] = [];
 
-  constructor(supabaseAdmin: SupabaseClient) {
-    const { drive, rootFolderId } = getDriveClient();
-    this.drive = drive;
-    this.rootFolderId = rootFolderId;
+  constructor(supabaseAdmin: SupabaseClient, injectedDrive?: drive_v3.Drive, injectedRootFolderId?: string) {
+    if (injectedDrive) {
+      this.drive = injectedDrive;
+      this.rootFolderId = injectedRootFolderId || process.env.GOOGLE_DRIVE_FOLDER_ID || '1UTm_ONdVoityeQ20pKM4-s7I1OrCZVro';
+    } else {
+      const { drive, rootFolderId } = getDriveClient();
+      this.drive = drive;
+      this.rootFolderId = injectedRootFolderId || rootFolderId;
+    }
     this.supabaseAdmin = supabaseAdmin;
   }
 
@@ -111,18 +200,25 @@ export class UniPukoDriveManager {
     return { email: this.rootOwnerEmail, permissionId: this.rootOwnerPermissionId };
   }
 
-  private async ensureFolder(parentId: string, folderName: string): Promise<string> {
+  private async findFolder(
+    parentId: string,
+    folderName: string,
+    signal?: AbortSignal
+  ): Promise<string | null> {
     const cacheKey = `${parentId}::${folderName}`;
     const cached = this.folderCache.get(cacheKey);
     if (cached) return cached;
 
     const escapedName = folderName.replace(/'/g, "\\'");
-    const listRes = await this.drive.files.list({
-      q: `'${parentId}' in parents and mimeType = 'application/vnd.google-apps.folder' and name = '${escapedName}' and trashed = false`,
-      fields: 'files(id, name)',
-      supportsAllDrives: true,
-      includeItemsFromAllDrives: true,
-    });
+    const listRes = await this.drive.files.list(
+      {
+        q: `'${parentId}' in parents and mimeType = 'application/vnd.google-apps.folder' and name = '${escapedName}' and trashed = false`,
+        fields: 'files(id, name)',
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      },
+      signal ? { signal } : undefined
+    );
 
     if (listRes.data.files && listRes.data.files.length > 0 && listRes.data.files[0].id) {
       const existingId = listRes.data.files[0].id;
@@ -130,6 +226,14 @@ export class UniPukoDriveManager {
       return existingId;
     }
 
+    return null;
+  }
+
+  private async ensureFolder(parentId: string, folderName: string): Promise<string> {
+    const existingId = await this.findFolder(parentId, folderName);
+    if (existingId) return existingId;
+
+    const cacheKey = `${parentId}::${folderName}`;
     const createRes = await this.drive.files.create({
       requestBody: {
         name: folderName,
@@ -149,30 +253,43 @@ export class UniPukoDriveManager {
     return newId;
   }
 
-  private async getFilesInFolder(folderId: string): Promise<DriveFolderFileEntry[]> {
+  private async getFilesInFolder(folderId: string, signal?: AbortSignal): Promise<DriveFolderFileEntry[]> {
     if (this.fileInFolderCache.has(folderId)) {
       return this.fileInFolderCache.get(folderId)!;
     }
 
     const entries: DriveFolderFileEntry[] = [];
-    const listRes = await this.drive.files.list({
-      q: `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
-      fields: 'files(id, name, size, appProperties)',
-      pageSize: 500,
-      supportsAllDrives: true,
-      includeItemsFromAllDrives: true,
-    });
+    let pageToken: string | undefined = undefined;
 
-    for (const f of listRes.data.files || []) {
-      if (f.id && f.name) {
-        entries.push({
-          id: f.id,
-          name: f.name.trim(),
-          size: Number(f.size || 0),
-          storageKey: f.appProperties?.storageKey,
-        });
+    do {
+      const listRes: { data: drive_v3.Schema$FileList } = await this.drive.files.list(
+        {
+          q: `'${folderId}' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+          fields: 'nextPageToken, files(id, name, size, appProperties)',
+          pageSize: 500,
+          pageToken,
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        },
+        signal ? { signal } : undefined
+      );
+
+      for (const f of listRes.data.files || []) {
+        if (f.id && f.name) {
+          const rawVer = f.appProperties?.displayNameVersion;
+          const parsedVer = rawVer && /^\d+$/.test(String(rawVer)) ? Number(rawVer) : undefined;
+          entries.push({
+            id: f.id,
+            name: f.name.trim(),
+            size: Number(f.size || 0),
+            storageKey: f.appProperties?.storageKey,
+            displayNameVersion: parsedVer,
+          });
+        }
       }
-    }
+
+      pageToken = listRes.data.nextPageToken || undefined;
+    } while (pageToken);
 
     this.fileInFolderCache.set(folderId, entries);
     return entries;
@@ -183,8 +300,9 @@ export class UniPukoDriveManager {
     displayName: string;
     iaaKodu: string;
     stage: PukoStageKey;
+    expectedVersion?: number;
   }): Promise<string> {
-    const { rawUrl, displayName, iaaKodu, stage } = params;
+    const { rawUrl, displayName, iaaKodu, stage, expectedVersion } = params;
     if (!rawUrl || !rawUrl.trim()) {
       throw new Error(`Kanıt URL adresi boş (${iaaKodu} - ${displayName || 'İsimsiz Kanıt'}).`);
     }
@@ -205,24 +323,72 @@ export class UniPukoDriveManager {
     const stageFolderName = STAGE_FOLDER_NAMES[stage] || STAGE_FOLDER_NAMES.odr;
     const stageFolderId = await this.ensureFolder(criterionFolderId, stageFolderName);
 
-    const storageFileName = parsed.filePath.split('/').pop() || 'kanit.pdf';
-    const ext = storageFileName.includes('.') ? storageFileName.slice(storageFileName.lastIndexOf('.')) : '.pdf';
-
-    let cleanFileName = (displayName || storageFileName).trim().replace(/[\\/:*?"<>|]/g, '_');
-    if (!cleanFileName.toLowerCase().endsWith(ext.toLowerCase())) {
-      cleanFileName += ext;
-    }
+    const storageFileName = parsed.filePath.split('/').pop() || '';
+    const cleanFileName = buildDriveFileName(displayName, parsed.filePath);
 
     // 1. Check if this exact file already exists (with non-zero size) in the stage folder on Google Drive
     const existingFiles = await this.getFilesInFolder(stageFolderId);
-    const matchedExisting = existingFiles.find(
-      f =>
-        f.size > 0 &&
-        (f.storageKey === storageKey ||
-          (!f.storageKey && f.name.toLowerCase() === storageFileName.toLowerCase()))
-    );
+    const matchResult = findDriveEvidenceMatch(existingFiles, storageKey, storageFileName);
 
-    if (matchedExisting) {
+    if (matchResult.status === 'ambiguous') {
+      throw new DriveAmbiguousMatchError({
+        iaaKodu: iaaKodu.trim(),
+        stage,
+        reason: matchResult.reason,
+        candidates: matchResult.candidates,
+      });
+    }
+
+    if (matchResult.status === 'matched') {
+      const matchedExisting = matchResult.file;
+      const needsNameHeal = matchedExisting.name !== cleanFileName;
+      const needsKeyHeal = matchedExisting.storageKey !== storageKey;
+      const needsVerHeal = Boolean(
+        expectedVersion && (matchedExisting.displayNameVersion || 0) < expectedVersion
+      );
+
+      if (needsNameHeal || needsKeyHeal || needsVerHeal) {
+        try {
+          const nextAppProps: Record<string, string> = {
+            storageKey,
+            ...(expectedVersion
+              ? { displayNameVersion: String(expectedVersion) }
+              : matchedExisting.displayNameVersion
+              ? { displayNameVersion: String(matchedExisting.displayNameVersion) }
+              : {}),
+          };
+          await this.drive.files.update({
+            fileId: matchedExisting.id,
+            requestBody: {
+              name: cleanFileName,
+              appProperties: nextAppProps,
+            },
+            fields: 'id, name, appProperties',
+            supportsAllDrives: true,
+          });
+          matchedExisting.name = cleanFileName;
+          matchedExisting.storageKey = storageKey;
+          if (expectedVersion) {
+            matchedExisting.displayNameVersion = expectedVersion;
+          }
+        } catch (healErr: any) {
+          console.warn('Drive export self-healing warning:', {
+            iaaKodu,
+            stage,
+            fileId: matchedExisting.id,
+            error: healErr?.message,
+          });
+          this.warnings.push({
+            iaaKodu: iaaKodu.trim(),
+            stage,
+            fileId: matchedExisting.id,
+            currentDriveName: matchedExisting.name,
+            expectedName: cleanFileName,
+            error: healErr?.message || 'Drive dosya adı senkronize edilemedi.',
+          });
+        }
+      }
+
       const fileLink = `https://drive.google.com/file/d/${matchedExisting.id}/view?usp=sharing`;
       this.resolvedUrlCache.set(cacheKey, fileLink);
       return fileLink;
@@ -256,6 +422,7 @@ export class UniPukoDriveManager {
         parents: [stageFolderId],
         appProperties: {
           storageKey,
+          ...(expectedVersion ? { displayNameVersion: String(expectedVersion) } : {}),
         },
       },
       fields: 'id, permissions(id, emailAddress, role)',
@@ -313,10 +480,108 @@ export class UniPukoDriveManager {
       name: cleanFileName,
       size: finalSize,
       storageKey,
+      displayNameVersion: expectedVersion,
     });
 
     const fileLink = `https://drive.google.com/file/d/${finalId}/view?usp=sharing`;
     this.resolvedUrlCache.set(cacheKey, fileLink);
     return fileLink;
+  }
+
+  /**
+   * Renames an already-uploaded Drive file within `<rootFolderId>/<iaaKodu>/<stageFolder>`
+   * without altering fileId, binary content, parents, or permissions.
+   * Never creates empty folders when the criterion/stage has not been exported yet.
+   */
+  public async renameEvidenceInDrive(params: {
+    iaaKodu: string;
+    storageKey: string;
+    decodedFilePath: string;
+    newDisplayName: string;
+    expectedVersion?: number;
+    signal?: AbortSignal;
+  }): Promise<{
+    status: 'updated' | 'not_in_drive' | 'ambiguous' | 'skipped_stale';
+    updatedCount: number;
+    candidates?: Array<{ id: string; name: string }>;
+  }> {
+    const { iaaKodu, storageKey, decodedFilePath, newDisplayName, expectedVersion, signal } = params;
+    const criterionFolderId = await this.findFolder(this.rootFolderId, iaaKodu.trim(), signal);
+    if (!criterionFolderId) {
+      return { status: 'not_in_drive', updatedCount: 0 };
+    }
+
+    const storageFileName = (decodedFilePath || '').split('/').pop() || '';
+    const cleanFileName = buildDriveFileName(newDisplayName, decodedFilePath);
+
+    const matchedEntries: DriveFolderFileEntry[] = [];
+    for (const stageFolderName of Object.values(STAGE_FOLDER_NAMES)) {
+      const stageFolderId = await this.findFolder(criterionFolderId, stageFolderName, signal);
+      if (!stageFolderId) continue;
+
+      const files = await this.getFilesInFolder(stageFolderId, signal);
+      const match = findDriveEvidenceMatch(files, storageKey, storageFileName);
+      if (match.status === 'ambiguous') {
+        return { status: 'ambiguous', updatedCount: 0, candidates: match.candidates };
+      }
+      if (match.status === 'matched') {
+        matchedEntries.push(match.file);
+      }
+    }
+
+    if (matchedEntries.length === 0) {
+      return { status: 'not_in_drive', updatedCount: 0 };
+    }
+
+    let updatedCount = 0;
+    let skippedStale = false;
+
+    for (const file of matchedEntries) {
+      const curVer = file.displayNameVersion || 0;
+      if (expectedVersion && curVer > expectedVersion) {
+        skippedStale = true;
+        continue;
+      }
+      if (
+        file.name === cleanFileName &&
+        file.storageKey === storageKey &&
+        (!expectedVersion || curVer >= expectedVersion)
+      ) {
+        continue;
+      }
+
+      await this.drive.files.update(
+        {
+          fileId: file.id,
+          requestBody: {
+            name: cleanFileName,
+            appProperties: {
+              storageKey,
+              ...(expectedVersion
+                ? { displayNameVersion: String(expectedVersion) }
+                : file.displayNameVersion
+                ? { displayNameVersion: String(file.displayNameVersion) }
+                : {}),
+            },
+          },
+          fields: 'id, name, appProperties',
+          supportsAllDrives: true,
+        },
+        signal ? { signal } : undefined
+      );
+
+      file.name = cleanFileName;
+      file.storageKey = storageKey;
+      if (expectedVersion) {
+        file.displayNameVersion = expectedVersion;
+      }
+      updatedCount++;
+    }
+
+    if (updatedCount === 0 && skippedStale) {
+      return { status: 'skipped_stale', updatedCount: 0 };
+    }
+
+    return { status: 'updated', updatedCount };
   }
 }

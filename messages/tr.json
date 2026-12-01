@@ -758,5 +758,27 @@
     "reject_success": "Rapor reddedildi ve bildirimler güncellendi.",
     "reject_error": "Reddedilirken hata oluştu.",
     "approve_confirm": "Bu raporu onaylamak istediğinize emin misiniz?"
+  },
+  "EvidenceRename": {
+    "button_label": "Adını Değiştir",
+    "modal_title": "Kanıt Dosya Adını Değiştir",
+    "modal_subtitle": "Fiziksel dosya bağlantısı korunur; yalnızca görünen ad güncellenir.",
+    "current_name": "Mevcut Ad",
+    "new_name_label": "Yeni Kanıt Adı",
+    "new_name_placeholder": "Örn: Ogrenci_Geri_Bildirim_Anket_Sonuclari",
+    "extension_locked_hint": "Gerçek dosya uzantısı korunur; farklı uzantı veya \\ / : * ? \" < > | eklenemez.",
+    "extensionless_hint": "Bu dosya depolamada uzantısız kayıtlıdır; ad uzantısız olarak güncellenir.",
+    "instant_sync_note": "Kaydettiğinizde ad PUKÖ, ÖDR tablosu ve Drive için anında güncellenir; sayfayı ayrıca kaydetmeniz gerekmez ve onay durumu değişmez.",
+    "invalid_target": "Bu kanıtın depolama bağlantısı doğrulanamadığı için yeniden adlandırılamıyor.",
+    "save_error": "Kanıt adı güncellenemedi.",
+    "network_error": "Sunucuyla iletişim kurulurken hata oluştu. Lütfen tekrar deneyin.",
+    "resynced_from_db": "Güncel ad sunucuyla eşitlendi: {name}",
+    "success_with_drive": "Kanıt adı güncellendi ve Google Drive ile eşitlendi: {name}",
+    "success_drive_deferred": "Kanıt adı sistemde güncellendi: {name} (Google Drive bir sonraki ÜniPUKÖ dışa aktarımında eşitlenecek).",
+    "success_drive_ambiguous": "Sistemde güncellendi ({name}), ancak Drive klasöründe aynı adlı birden fazla eski dosya bulunduğu için Drive adına dokunulmadı.",
+    "success_db_only": "Kanıt adı güncellendi: {name}",
+    "cancel": "Vazgeç",
+    "saving": "Güncelleniyor...",
+    "save_button": "Adını Güncelle"
   }
 }

@@ -42,6 +42,23 @@ export default function UniPukoClient({
   const [isDownloadingAll, setIsDownloadingAll] = useState(false);
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
 
+  const notifyDriveWarningsIfAny = (res: Response) => {
+    const rawHeader = res.headers.get('X-UniPuko-Drive-Warnings');
+    if (!rawHeader) return;
+    try {
+      const parsed = JSON.parse(decodeURIComponent(rawHeader));
+      const count = Number(parsed?.count || 0);
+      if (count > 0) {
+        toast.error(
+          `${count} adet Drive dosya adı eşitlenemedi (Word çıktısı oluşturuldu; bir sonraki dışa aktarımda tekrar denenecektir).`,
+          { duration: 6000 }
+        );
+      }
+    } catch {
+      toast.error('Bazı Drive dosya adları eşitlenemedi; bir sonraki dışa aktarımda tekrar denenecektir.', { duration: 5000 });
+    }
+  };
+
   const handleDownloadSingle = async (item: UniPukoCriterionItem) => {
     try {
       setDownloadingId(item.altOlcutId);
@@ -64,6 +81,7 @@ export default function UniPukoClient({
       window.URL.revokeObjectURL(url);
 
       toast.success(`${item.iaaKodu} formu başarıyla indirildi!`, { id: toastId });
+      notifyDriveWarningsIfAny(res);
     } catch (err: any) {
       toast.error(err.message || 'İndirme sırasında hata oluştu.');
     } finally {
@@ -100,6 +118,7 @@ export default function UniPukoClient({
       window.URL.revokeObjectURL(url);
 
       toast.success(`Tüm onaylı formlar (${approvedItems.length} adet) tek bir Word belgesi (.docx) olarak indirildi!`, { id: toastId });
+      notifyDriveWarningsIfAny(res);
     } catch (err: any) {
       toast.error(err.message || 'Toplu indirme sırasında hata oluştu.');
     } finally {

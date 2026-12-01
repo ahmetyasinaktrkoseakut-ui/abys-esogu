@@ -3,6 +3,7 @@ import { cookies } from 'next/headers';
 import { createServerClient } from '@supabase/ssr';
 import { createClient } from '@supabase/supabase-js';
 import { logAction } from '@/lib/logger';
+import { executeWithLockRetry, RETRYABLE_PG_LOCK_CODES } from '@/lib/kanitAdlandirma';
 
 export async function POST(request: Request) {
   try {
@@ -167,14 +168,16 @@ export async function POST(request: Request) {
         updatePayload.yonetici_anket_analizi = yonetici_anket_analizi;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from('ozdegerlendirme_raporlari')
-        .update(updatePayload)
-        .eq('id', existingRecord.id)
-        .select()
-        .single();
-      if (error) throw error;
-      resultRecord = data;
+      const updateResult = await executeWithLockRetry(async () => {
+        return await supabaseAdmin
+          .from('ozdegerlendirme_raporlari')
+          .update(updatePayload)
+          .eq('id', existingRecord.id)
+          .select()
+          .single();
+      });
+      if (updateResult.error) throw updateResult.error;
+      resultRecord = updateResult.data;
     } else {
       const insertPayload: Record<string, any> = {
         alt_olcut_id: String(alt_olcut_id),
@@ -192,13 +195,15 @@ export async function POST(request: Request) {
         insertPayload.yonetici_anket_analizi = yonetici_anket_analizi;
       }
 
-      const { data, error } = await supabaseAdmin
-        .from('ozdegerlendirme_raporlari')
-        .insert(insertPayload)
-        .select()
-        .single();
-      if (error) throw error;
-      resultRecord = data;
+      const insertResult = await executeWithLockRetry(async () => {
+        return await supabaseAdmin
+          .from('ozdegerlendirme_raporlari')
+          .insert(insertPayload)
+          .select()
+          .single();
+      });
+      if (insertResult.error) throw insertResult.error;
+      resultRecord = insertResult.data;
     }
 
     // 5. ÖDR Kaydı ise PUKÖ senkronizasyonu ve ardından işlem logu
@@ -255,6 +260,12 @@ export async function POST(request: Request) {
     return NextResponse.json({ success: true, data: resultRecord });
   } catch (error: any) {
     console.error('Save report API error:', error);
+    if (error?.code && RETRYABLE_PG_LOCK_CODES.has(error.code)) {
+      return NextResponse.json(
+        { error: 'Eşzamanlı bir kanıt veya rapor kilidi nedeniyle kayıt tamamlanamadı. Lütfen tekrar deneyin.' },
+        { status: 409 }
+      );
+    }
     return NextResponse.json({ error: error.message || 'Rapor kaydedilirken bir hata oluştu.' }, { status: 500 });
   }
 }

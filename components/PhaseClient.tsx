@@ -2,7 +2,7 @@
 
 import { useState, useEffect, use } from 'react';
 import { supabase } from '@/lib/supabase/client';
-import { Loader2, Plus, Info, Save, Link as LinkIcon, Settings, CalendarDays, ExternalLink, Trash2, Pencil, Eye, Inbox, CheckCircle2, XCircle, Clock, FileText, Download, Copy, Check, AlertTriangle, X } from 'lucide-react';
+import { Loader2, Plus, Info, Save, Link as LinkIcon, Settings, CalendarDays, ExternalLink, Trash2, Pencil, Eye, Inbox, CheckCircle2, XCircle, Clock, FileText, Download, Copy, Check, AlertTriangle, X, FilePenLine } from 'lucide-react';
 import { degerlendirTekAsama } from '@/lib/pukoStresTesti';
 import { useTranslations, useLocale } from 'next-intl';
 import { useRouter } from '@/i18n/routing';
@@ -11,9 +11,11 @@ import StepPanel from '@/components/StepPanel';
 import RichTextEditor, { RichTextEditorRef } from '@/components/RichTextEditor';
 import { getLocalizedField } from '@/lib/i18n-utils';
 import { validateFileSize, getAssignedLetter, toProxyStorageUrl, sanitizeReportHtmlLinks } from '@/lib/utils';
+import { applyRenameToEvidenceArray, executeWithLockRetry, resolveItemStorageTarget } from '@/lib/kanitAdlandirma';
 import { validateUploadedFile } from '@/lib/fileValidation';
 import { usePeriod } from '@/contexts/PeriodContext';
 import EvidenceAnnotatorModal from '@/components/EvidenceAnnotatorModal';
+import KanitAdlandirModal from '@/components/KanitAdlandirModal';
 import { useRef } from 'react';
 
 interface Eylem {
@@ -46,10 +48,14 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
   const [isSaving, setIsSaving] = useState(false);
   const [uploadingDoc, setUploadingDoc] = useState(false);
   const [isReadOnly, setIsReadOnly] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isObserver, setIsObserver] = useState(false);
+  const [renameTargetDoc, setRenameTargetDoc] = useState<any>(null);
   const [ustBirimOnerileri, setUstBirimOnerileri] = useState<any[]>([]);
   const [deletedDocs, setDeletedDocs] = useState<any[]>([]); // To hold docs that need physical deletion
   const t = useTranslations('Phase');
   const tStepPanel = useTranslations('StepPanel');
+  const tRename = useTranslations('EvidenceRename');
   const locale = useLocale();
   const router = useRouter();
   const { selectedPeriod } = usePeriod();
@@ -105,12 +111,14 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
       durum: onayDurumu || 'Taslak',
     };
 
-    const { data, error } = await supabase
-      .from('puko_degerlendirmeleri')
-      .upsert(upsertData, {
-        onConflict: 'alt_olcut_id,puko_asamasi,donem_id',
-      })
-      .select();
+    const { data, error } = await executeWithLockRetry(async () => {
+      return await supabase
+        .from('puko_degerlendirmeleri')
+        .upsert(upsertData, {
+          onConflict: 'alt_olcut_id,puko_asamasi,donem_id',
+        })
+        .select();
+    });
 
     if (error) throw error;
     if (data && data[0]?.id && !pukoId) {
@@ -359,8 +367,12 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
       if (user) {
         const { data: profile } = await supabase.from('profiller').select('rol').eq('id', user.id).maybeSingle();
         const role = profile?.rol?.toLowerCase() || '';
-        const isAdminOrObserver = role.includes('yonetici') || role.includes('yönetici') || role.includes('admin') || role.includes('gözlemci') || role.includes('gozlemci');
-        
+        const localIsAdmin = role.includes('yonetici') || role.includes('yönetici') || role.includes('admin');
+        const localIsObserver = role.includes('gözlemci') || role.includes('gozlemci');
+        const isAdminOrObserver = localIsAdmin || localIsObserver;
+        setIsAdmin(localIsAdmin);
+        setIsObserver(localIsObserver);
+
         if (isAdminOrObserver || selectedPeriod?.is_active === false || selectedPeriod?.is_sealed === true) {
           setIsReadOnly(true);
         }
@@ -546,10 +558,12 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
       let savedRecordId = existingRecord?.id;
 
       if (existingRecord?.id) {
-        const { error: updateErr } = await supabase
-          .from('puko_degerlendirmeleri')
-          .update(upsertData)
-          .eq('id', existingRecord.id);
+        const { error: updateErr } = await executeWithLockRetry(async () => {
+          return await supabase
+            .from('puko_degerlendirmeleri')
+            .update(upsertData)
+            .eq('id', existingRecord.id);
+        });
         if (updateErr) throw updateErr;
         
         await logAction({
@@ -560,11 +574,13 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
           yeniVeri: upsertData
         });
       } else {
-        const { data: newRec, error: insertErr } = await supabase
-          .from('puko_degerlendirmeleri')
-          .insert(upsertData)
-          .select('id')
-          .maybeSingle();
+        const { data: newRec, error: insertErr } = await executeWithLockRetry(async () => {
+          return await supabase
+            .from('puko_degerlendirmeleri')
+            .insert(upsertData)
+            .select('id')
+            .maybeSingle();
+        });
         if (insertErr) throw insertErr;
         
         savedRecordId = newRec?.id;
@@ -1083,6 +1099,23 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
                       </div>
                       
                       <div className="flex items-center gap-1">
+                        {((isAdmin || !isReadOnly) &&
+                          !isObserver &&
+                          selectedPeriod?.is_active !== false &&
+                          selectedPeriod?.is_sealed !== true &&
+                          Boolean(resolveItemStorageTarget(doc))) && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              setRenameTargetDoc(doc);
+                            }}
+                            className="p-1.5 bg-indigo-50 text-indigo-600 rounded flex-shrink-0 hover:bg-indigo-100 transition-colors"
+                            title={tRename('button_label')}
+                          >
+                            <FilePenLine className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button 
                           onClick={(e) => { e.preventDefault(); handleOpenAnnotator(idx, false); }} 
                           className="p-1.5 bg-amber-50 text-amber-600 rounded flex-shrink-0 hover:bg-amber-100 transition-colors" 
@@ -1493,6 +1526,18 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
           </div>
         </div>
       </div>
+    )}
+    {selectedPeriod?.id && (
+      <KanitAdlandirModal
+        isOpen={Boolean(renameTargetDoc)}
+        onClose={() => setRenameTargetDoc(null)}
+        donemId={String(selectedPeriod.id)}
+        altOlcutId={resolvedParams.id}
+        evidenceItem={renameTargetDoc}
+        onRenamed={({ storageKey, newName }) => {
+          setDokumanlar(prev => applyRenameToEvidenceArray(prev, storageKey, newName).updatedItems);
+        }}
+      />
     )}
   </>
 );

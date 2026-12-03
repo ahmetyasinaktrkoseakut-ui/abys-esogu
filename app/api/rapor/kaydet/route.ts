@@ -168,10 +168,6 @@ export async function POST(request: Request) {
       kayitId: savedRecord.id || payload.id,
       eskiVeri: existingRecord || null,
       yeniVeri: savedRecord,
-      detay:
-        saveMode === 'evidence_only'
-          ? 'ÖDR kanıt listesi güvenli birleştirme ile güncellendi'
-          : 'ÖDR raporu güvenli birleştirme ile kaydedildi',
     });
 
     return NextResponse.json({

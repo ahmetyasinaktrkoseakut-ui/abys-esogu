@@ -181,10 +181,6 @@ export async function POST(request: Request) {
       kayitId: savedRecord.id ? String(savedRecord.id) : payload.id ? String(payload.id) : undefined,
       eskiVeri: existingRecord || null,
       yeniVeri: savedRecord,
-      detay:
-        saveMode === 'evidence_only'
-          ? `PUKÖ (${stage}) kanıt listesi güvenli birleştirme ile güncellendi`
-          : `PUKÖ Değerlendirmesi Güncellendi (${stage})`,
     });
 
     return NextResponse.json({

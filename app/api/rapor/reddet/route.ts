@@ -3,6 +3,7 @@ import { cookies } from 'next/headers';
 import { createServerClient } from '@supabase/ssr';
 import { createClient } from '@supabase/supabase-js';
 import { sendSingleEmail, createRejectionEmailHtml } from '@/lib/email';
+import { logAction } from '@/lib/logger';
 
 export async function POST(request: Request) {
   try {
@@ -131,6 +132,16 @@ export async function POST(request: Request) {
     const previousStatus = report.onay_durumu;
     const previousReason = report.red_nedeni;
 
+    const { data: currentStages, error: stagesFetchError } = await supabaseAdmin
+      .from('puko_degerlendirmeleri')
+      .select('id, durum, red_nedeni')
+      .eq('alt_olcut_id', report.alt_olcut_id)
+      .eq('donem_id', report.donem_id);
+
+    if (stagesFetchError) {
+      return NextResponse.json({ error: 'PUKÖ değerlendirmeleri okunamadı.' }, { status: 500 });
+    }
+
     // 7. Adım 1: Rapor Durumunu Güncelleme (Koşullu Tekil Güncelleme)
     const { data: updatedReport, error: updateError } = await supabaseAdmin
       .from('ozdegerlendirme_raporlari')
@@ -146,32 +157,98 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Rapor durumu güncellenemedi.' }, { status: 500 });
     }
 
-    // 8. Adım 2: PUKÖ Tablosunu Güncelleme
-    const { error: pukoError } = await supabaseAdmin
+    // 8. Adım 2: PUKÖ Tablosunu Güncelleme ve tüm beklenen satırların güncellendiğini doğrulama
+    const expectedStageIds = new Set((currentStages || []).map((s: any) => String(s.id)));
+    const { data: updatedPukoRows, error: pukoError } = await supabaseAdmin
       .from('puko_degerlendirmeleri')
       .update({
         durum: 'Reddedildi',
         red_nedeni: trimmedReason,
       })
       .eq('alt_olcut_id', report.alt_olcut_id)
-      .eq('donem_id', report.donem_id);
+      .eq('donem_id', report.donem_id)
+      .select('id');
 
-    // TELAFİ (Rollback): Eğer PUKÖ güncellemesi başarısız olursa raporu eski durumuna döndür
-    if (pukoError) {
-      console.warn('[REJECT] PUKÖ güncellemesi başarısız, rapor durumu geri alınıyor:', pukoError);
-      await supabaseAdmin
-        .from('ozdegerlendirme_raporlari')
-        .update({
-          onay_durumu: previousStatus,
-          red_nedeni: previousReason,
-        })
-        .eq('id', raporId);
+    const updatedStageIds = new Set((updatedPukoRows || []).map((r: any) => String(r.id)));
+    const pukoRowsMissing = Array.from(expectedStageIds).some(id => !updatedStageIds.has(id));
+
+    // TELAFİ (Rollback): Eğer PUKÖ güncellemesi hata verir veya beklenen satırlar güncellenmezse geri al
+    if (pukoError || pukoRowsMissing) {
+      console.warn('[REJECT] PUKÖ güncellemesi eksik/başarısız, rapor durumu geri alınıyor:', pukoError);
+      const rollbackErrors: string[] = [];
+      try {
+        const { data: rbOdr, error: rbOdrErr } = await supabaseAdmin
+          .from('ozdegerlendirme_raporlari')
+          .update({
+            onay_durumu: previousStatus,
+            red_nedeni: previousReason,
+          })
+          .eq('id', raporId)
+          .select('id')
+          .maybeSingle();
+
+        if (rbOdrErr) {
+          rollbackErrors.push(`ÖDR geri alınamadı: ${rbOdrErr.message}`);
+        } else if (!rbOdr?.id) {
+          rollbackErrors.push('ÖDR geri alma işlemi hiçbir satırı güncellemedi.');
+        }
+
+        if (currentStages && currentStages.length > 0 && updatedStageIds.size > 0) {
+          const pukoRollbackResults = await Promise.all(
+            currentStages
+              .filter((stage: any) => updatedStageIds.has(String(stage.id)))
+              .map(async (stage: any) => {
+                const { data: rbPuko, error: rbPukoErr } = await supabaseAdmin
+                  .from('puko_degerlendirmeleri')
+                  .update({ durum: stage.durum, red_nedeni: stage.red_nedeni })
+                  .eq('id', stage.id)
+                  .select('id')
+                  .maybeSingle();
+                if (rbPukoErr) return `PUKÖ #${stage.id}: ${rbPukoErr.message}`;
+                if (!rbPuko?.id) return `PUKÖ #${stage.id} güncellenemedi`;
+                return null;
+              })
+          );
+          for (const errMsg of pukoRollbackResults) {
+            if (errMsg) rollbackErrors.push(errMsg);
+          }
+        }
+      } catch (rollbackErr: any) {
+        console.error('[REJECT] ÖDR/PUKÖ telafi geri alma hatası:', rollbackErr);
+        rollbackErrors.push(rollbackErr?.message || 'Beklenmeyen geri alma hatası');
+      }
+
+      if (rollbackErrors.length > 0) {
+        console.error('[REJECT] Telafi geri alma hataları:', rollbackErrors);
+        return NextResponse.json(
+          {
+            error:
+              'PUKÖ değerlendirmeleri güncellenemedi ve telafi geri alması başarısız oldu; kısmi güncelleme kalmış olabilir. Lütfen kayıt durumunu kontrol ediniz.',
+            rollbackFailed: true,
+            rollbackErrors,
+          },
+          { status: 500 }
+        );
+      }
 
       return NextResponse.json(
         { error: 'PUKÖ değerlendirmeleri güncellenemedi, işlem geri alındı.' },
         { status: 500 }
       );
     }
+
+    await logAction({
+      supabase: supabaseAdmin,
+      userId: user.id,
+      islemTipi: 'UPDATE',
+      tabloAdi: 'ozdegerlendirme_raporlari (red)',
+      kayitId: report.id,
+      yeniVeri: {
+        durum: 'Reddedildi',
+        alt_olcut_id: report.alt_olcut_id,
+        red_nedeni: trimmedReason,
+      },
+    });
 
     // 9. Adım 3: Dahili Bildirimler Tablosuna Kayıt
     // Atanan hocaları sunucu tarafında bul

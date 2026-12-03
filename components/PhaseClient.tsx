@@ -11,7 +11,8 @@ import StepPanel from '@/components/StepPanel';
 import RichTextEditor, { RichTextEditorRef } from '@/components/RichTextEditor';
 import { getLocalizedField } from '@/lib/i18n-utils';
 import { validateFileSize, getAssignedLetter, toProxyStorageUrl, sanitizeReportHtmlLinks } from '@/lib/utils';
-import { applyRenameToEvidenceArray, executeWithLockRetry, resolveItemStorageTarget } from '@/lib/kanitAdlandirma';
+import { applyRenameToEvidenceArray, resolveItemStorageTarget } from '@/lib/kanitAdlandirma';
+import { extractEvidenceIdentities } from '@/lib/odrKanitSync';
 import { validateUploadedFile } from '@/lib/fileValidation';
 import { usePeriod } from '@/contexts/PeriodContext';
 import EvidenceAnnotatorModal from '@/components/EvidenceAnnotatorModal';
@@ -44,6 +45,7 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
   const [riskAnalizi, setRiskAnalizi] = useState('');
   const [eylemler, setEylemler] = useState<Eylem[]>([]);
   const [dokumanlar, setDokumanlar] = useState<any[]>([]); // Array of { name: string, url: string, size?: number }
+  const [baseEvidenceIdentities, setBaseEvidenceIdentities] = useState<string[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [uploadingDoc, setUploadingDoc] = useState(false);
@@ -95,46 +97,42 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
     ...(d?.annotated_url ? { annotated_url: toProxyStorageUrl(d.annotated_url, '') } : {}),
   });
 
-  // Direct fresh database persistence to prevent React stale closure bugs
+  // Server-enforced 3-way merge persistence via /api/puko/kaydet
   const persistData = async (updatedDocs: any[], updatedAciklama: string) => {
     if (!selectedPeriod) return;
 
     const cleanAciklama = sanitizeReportHtmlLinks(updatedAciklama || '', '');
     const normalizedDocs = (updatedDocs || []).map(normalizeEvidenceDoc);
 
-    const upsertData: Record<string, any> = {
-      alt_olcut_id: resolvedParams.id,
-      puko_asamasi: phaseId,
-      donem_id: selectedPeriod.id,
-      aciklama: cleanAciklama,
-      kanit_dosyalari: normalizedDocs,
-      durum: onayDurumu || 'Taslak',
-    };
-
-    const { data, error } = await executeWithLockRetry(async () => {
-      return await supabase
-        .from('puko_degerlendirmeleri')
-        .upsert(upsertData, {
-          onConflict: 'alt_olcut_id,puko_asamasi,donem_id',
-        })
-        .select();
+    const saveRes = await fetch('/api/puko/kaydet', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        alt_olcut_id: resolvedParams.id,
+        donem_id: selectedPeriod.id,
+        puko_asamasi: phaseId,
+        aciklama: cleanAciklama,
+        kanit_dosyalari: normalizedDocs,
+        base_evidence_identities: baseEvidenceIdentities,
+      }),
     });
 
-    if (error) throw error;
-    if (data && data[0]?.id && !pukoId) {
-      setPukoId(data[0].id);
+    const saveJson = await saveRes.json().catch(() => ({}));
+    if (!saveRes.ok || !saveJson?.success) {
+      throw new Error(saveJson?.error || 'PUKÖ aşaması kaydedilemedi.');
     }
 
-    try {
-      await logAction({
-        supabase,
-        islemTipi: 'UPDATE',
-        tabloAdi: 'puko_degerlendirmeleri',
-        kayitId: data && data[0]?.id ? String(data[0].id) : undefined,
-        yeniVeri: upsertData,
-        detay: `PUKÖ Değerlendirmesi Güncellendi (${phaseId})`
-      });
-    } catch (_) {}
+    const savedRow = saveJson.data || {};
+    if (savedRow.id && !pukoId) {
+      setPukoId(savedRow.id);
+    }
+    const mergedDocs = Array.isArray(savedRow.kanit_dosyalari) ? savedRow.kanit_dosyalari : normalizedDocs;
+    setDokumanlar(mergedDocs);
+    setBaseEvidenceIdentities(
+      Array.isArray(saveJson.base_evidence_identities)
+        ? saveJson.base_evidence_identities
+        : extractEvidenceIdentities(mergedDocs)
+    );
   };
 
   // DOMParser helper to cleanly update inline evidence links and data-evidence-id attributes
@@ -237,33 +235,52 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
             puko_asamasi: row.puko_asamasi,
             donem_id: row.donem_id,
             kanit_dosyalari: updatedRowDocs,
+            originalDocs: row.kanit_dosyalari,
             aciklama: updatedHtml,
-            durum: row.durum || 'Taslak',
           });
         }
       }
 
-      // Persist all updated rows in a single bulk upsert request without id field
-      if (rowsToUpdate.length > 0) {
-        const bulkPayload = rowsToUpdate.map(({ id, ...payload }) => payload);
-
-        const { error: bulkUpdateError } = await supabase
-          .from('puko_degerlendirmeleri')
-          .upsert(bulkPayload, {
-            onConflict: 'alt_olcut_id,puko_asamasi,donem_id',
-          });
-
-        if (bulkUpdateError) throw bulkUpdateError;
+      // Persist updated rows through safe /api/puko/kaydet 3-way merge endpoint
+      let updatedActiveRow: any = null;
+      let updatedActiveIdentities: string[] | null = null;
+      for (const row of rowsToUpdate) {
+        const res = await fetch('/api/puko/kaydet', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            alt_olcut_id: row.alt_olcut_id,
+            puko_asamasi: row.puko_asamasi,
+            donem_id: row.donem_id,
+            kanit_dosyalari: row.kanit_dosyalari,
+            aciklama: row.aciklama,
+            base_evidence_identities: extractEvidenceIdentities(row.originalDocs || []),
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || 'Kanıtlar yeniden numaralandırılırken hata oluştu.');
+        }
+        if (row.puko_asamasi === phaseId && json.data) {
+          updatedActiveRow = json.data;
+          updatedActiveIdentities = Array.isArray(json.base_evidence_identities)
+            ? json.base_evidence_identities
+            : extractEvidenceIdentities(json.data.kanit_dosyalari || []);
+        }
       }
 
       setPreviousDocsCount(currentStagePrevCount);
 
       // Force update live React state and TipTap editor instance for active stage
-      const currentActiveRow = rowsToUpdate.find(r => r.puko_asamasi === phaseId);
+      const currentActiveRow = updatedActiveRow || rowsToUpdate.find(r => r.puko_asamasi === phaseId);
       if (currentActiveRow) {
-        setDokumanlar(currentActiveRow.kanit_dosyalari);
-        setAciklama(currentActiveRow.aciklama);
-        editorRef.current?.setHTML(currentActiveRow.aciklama);
+        const nextDocs = currentActiveRow.kanit_dosyalari || [];
+        setDokumanlar(nextDocs);
+        setAciklama(currentActiveRow.aciklama || '');
+        editorRef.current?.setHTML(currentActiveRow.aciklama || '');
+        setBaseEvidenceIdentities(
+          updatedActiveIdentities || extractEvidenceIdentities(nextDocs)
+        );
       }
 
       return rowsToUpdate;
@@ -422,14 +439,17 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
         setOnayDurumu(pukoData.durum || 'Taslak');
         setAciklama(sanitizeReportHtmlLinks(pukoData.aciklama || '', ''));
         setRiskAnalizi(pukoData.risk_analizi || '');
-        // handle JSONB or Text array for kanit_dosyalari
-        setDokumanlar(Array.isArray(pukoData.kanit_dosyalari) ? pukoData.kanit_dosyalari : []);
+        const loadedDocs = Array.isArray(pukoData.kanit_dosyalari) ? pukoData.kanit_dosyalari : [];
+        setDokumanlar(loadedDocs);
+        setBaseEvidenceIdentities(extractEvidenceIdentities(loadedDocs));
         // handle string array backward compatibility
         const oneriler = Array.isArray(pukoData.ust_birim_onerileri) ? pukoData.ust_birim_onerileri : [];
         setUstBirimOnerileri(oneriler.map((o: any) => typeof o === 'string' ? { birim: '', oneri: o } : o));
       } else {
         setPukoId(null);
         setOnayDurumu('');
+        setDokumanlar([]);
+        setBaseEvidenceIdentities([]);
         setUstBirimOnerileri([]);
       }
 
@@ -526,91 +546,48 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
     setIsSaving(true);
     try {
       if (!selectedPeriod) throw new Error("Aktif dönem seçili değil.");
-      
-      const { data: { user } } = await supabase.auth.getUser();
-      
-      const upsertData: Record<string, any> = {
+
+      const normalizedDocs = (dokumanlar || []).map(normalizeEvidenceDoc);
+      const requestBody: Record<string, any> = {
         alt_olcut_id: resolvedParams.id,
-        puko_asamasi: phaseId,
         donem_id: selectedPeriod.id,
+        puko_asamasi: phaseId,
         aciklama: sanitizeReportHtmlLinks(aciklama || '', ''),
         risk_analizi: riskAnalizi,
-        kanit_dosyalari: (dokumanlar || []).map(normalizeEvidenceDoc)
+        kanit_dosyalari: normalizedDocs,
+        base_evidence_identities: baseEvidenceIdentities,
       };
 
-      if (!isReadOnly) {
-        upsertData.durum = 'Taslak';
-        upsertData.red_nedeni = null;
-      }
-
       if (phaseId === 'onlem') {
-        upsertData.ust_birim_onerileri = ustBirimOnerileri;
-      }
-      
-      const { data: existingRecord } = await supabase
-        .from('puko_degerlendirmeleri')
-        .select('id')
-        .eq('alt_olcut_id', resolvedParams.id)
-        .eq('puko_asamasi', phaseId)
-        .eq('donem_id', selectedPeriod?.id)
-        .maybeSingle();
-
-      let savedRecordId = existingRecord?.id;
-
-      if (existingRecord?.id) {
-        const { error: updateErr } = await executeWithLockRetry(async () => {
-          return await supabase
-            .from('puko_degerlendirmeleri')
-            .update(upsertData)
-            .eq('id', existingRecord.id);
-        });
-        if (updateErr) throw updateErr;
-        
-        await logAction({
-          supabase,
-          islemTipi: 'UPDATE',
-          tabloAdi: 'puko_degerlendirmeleri',
-          kayitId: existingRecord.id,
-          yeniVeri: upsertData
-        });
-      } else {
-        const { data: newRec, error: insertErr } = await executeWithLockRetry(async () => {
-          return await supabase
-            .from('puko_degerlendirmeleri')
-            .insert(upsertData)
-            .select('id')
-            .maybeSingle();
-        });
-        if (insertErr) throw insertErr;
-        
-        savedRecordId = newRec?.id;
-
-        await logAction({
-          supabase,
-          islemTipi: 'INSERT',
-          tabloAdi: 'puko_degerlendirmeleri',
-          kayitId: newRec?.id,
-          yeniVeri: upsertData
-        });
+        requestBody.ust_birim_onerileri = ustBirimOnerileri;
       }
 
-      // BİLDİRİM TETİKLEYİCİ: Eğer 'Beklemede' bir kayıt yoksa veya bu bir yeni gönderimse tetikle
-      if (!isReadOnly) {
-        const { data: existingNotif } = await supabase
-          .from('puko_degerlendirmeleri')
-          .select('id')
-          .eq('alt_olcut_id', resolvedParams.id)
-          .eq('donem_id', selectedPeriod?.id)
-          .eq('durum', 'Beklemede')
-          .limit(1)
-          .maybeSingle();
+      const saveRes = await fetch('/api/puko/kaydet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+      });
 
-        if (!existingNotif) {
-          // Yeni bir bildirim kaydı oluştur (Puko tablosu üzerinden yürüyoruz)
-          // Zaten yukarıda upsert yaptık, bu kontrol sadece UI tarafında bildirim merkezini tetiklemek için.
-          // Eğer durum zaten Beklemede olarak kaydedildiyse bildirim merkezinde görünecektir.
-        }
+      const saveJson = await saveRes.json().catch(() => ({}));
+      if (!saveRes.ok || !saveJson?.success) {
+        throw new Error(saveJson?.error || 'PUKÖ aşaması kaydedilemedi.');
       }
+
+      const savedRow = saveJson.data || {};
+      const savedRecordId = savedRow.id ? String(savedRow.id) : pukoId;
+      if (savedRow.id) {
+        setPukoId(savedRow.id);
+      }
+      if (savedRow.durum !== undefined) {
+        setOnayDurumu(savedRow.durum || 'Taslak');
+      }
+      const mergedDocs = Array.isArray(savedRow.kanit_dosyalari) ? savedRow.kanit_dosyalari : normalizedDocs;
+      setDokumanlar(mergedDocs);
+      setBaseEvidenceIdentities(
+        Array.isArray(saveJson.base_evidence_identities)
+          ? saveJson.base_evidence_identities
+          : extractEvidenceIdentities(mergedDocs)
+      );
 
       if (showEylemPlanTablosu) {
         const toInsert = eylemler
@@ -1535,7 +1512,11 @@ export default function PhaseClient({ params, phaseId, phaseTitle, showEylemPlan
         altOlcutId={resolvedParams.id}
         evidenceItem={renameTargetDoc}
         onRenamed={({ storageKey, newName }) => {
-          setDokumanlar(prev => applyRenameToEvidenceArray(prev, storageKey, newName).updatedItems);
+          setDokumanlar(prev => {
+            const next = applyRenameToEvidenceArray(prev, storageKey, newName).updatedItems;
+            setBaseEvidenceIdentities(extractEvidenceIdentities(next));
+            return next;
+          });
         }}
       />
     )}

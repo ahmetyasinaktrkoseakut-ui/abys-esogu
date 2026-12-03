@@ -10,11 +10,12 @@ import {
 } from '@/lib/uni-puko/docx-generator';
 import {
   UniPukoDriveManager,
-  PukoStageKey,
-  detectStageFromUrl,
   DriveAmbiguousMatchError,
 } from '@/lib/uni-puko/drive-service';
-import { resolveItemStorageTarget } from '@/lib/kanitAdlandirma';
+import {
+  buildDeduplicatedExportEvidencePlan,
+  ExportDeduplicatedEvidenceItem,
+} from '@/lib/odrKanitSync';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
@@ -261,74 +262,60 @@ async function handleExport(request: NextRequest) {
       const pOnlem = findPuko('onlem');
       const pOlgunluk = findPuko('olgunluk');
 
-      let stageEvidenceCounter = 1;
+      const plan = buildDeduplicatedExportEvidencePlan({
+        pukoByStage: {
+          planlama: pPlanlama?.kanit_dosyalari || [],
+          uygulama: pUygulama?.kanit_dosyalari || [],
+          kontrol: pKontrol?.kanit_dosyalari || [],
+          onlem: pOnlem?.kanit_dosyalari || [],
+        },
+        odrKanitlar: Array.isArray(odr.kanitlar) ? [...odr.kanitlar] : [],
+        authMetaByStorageKey,
+      });
 
-      const resolveStageKanitlar = async (
-        rawList: any[],
-        stage: PukoStageKey
-      ): Promise<ResolvedEvidenceItem[]> => {
-        if (!Array.isArray(rawList) || rawList.length === 0) return [];
-        const items: ResolvedEvidenceItem[] = [];
-        for (let i = 0; i < rawList.length; i++) {
-          const item = rawList[i];
-          const target = resolveItemStorageTarget(item);
-          const rawUrl =
-            item?.url ||
-            item?.dosya_url ||
-            (target ? `/api/storage/${target.bucket}/${target.encodedFilePath}` : '');
-          const assignedNo = stageEvidenceCounter++;
-          const authMeta = target ? authMetaByStorageKey.get(target.storageKey) : undefined;
-          const name = authMeta?.displayName || item?.name || `Kanıt ${assignedNo}`;
-          const driveUrl = await driveManager.resolveEvidenceDriveUrl({
-            rawUrl,
-            displayName: name,
+      // Her kanonik storageKey için Drive çözümleme/yükleme yalnızca BİR KEZ ve deterministik ilk PUKÖ aşamasıyla çalışır
+      const resolvedDriveUrlCache = new Map<string, string>();
+      const resolveItemOnce = async (entry: ExportDeduplicatedEvidenceItem): Promise<ResolvedEvidenceItem> => {
+        let driveUrl = resolvedDriveUrlCache.get(entry.cacheKey);
+        if (!driveUrl) {
+          driveUrl = await driveManager.resolveEvidenceDriveUrl({
+            rawUrl: entry.rawUrl,
+            displayName: entry.name,
             iaaKodu,
-            stage,
-            expectedVersion: authMeta?.version,
+            stage: entry.canonicalStage,
+            expectedVersion: entry.expectedVersion,
           });
-          items.push({
-            no: assignedNo,
-            name,
-            originalUrl: rawUrl,
-            driveUrl,
-          });
+          resolvedDriveUrlCache.set(entry.cacheKey, driveUrl);
         }
-        return items;
+        return {
+          no: entry.no,
+          name: entry.name,
+          originalUrl: entry.rawUrl,
+          driveUrl,
+        };
       };
 
-      const planlamaKanitlar = await resolveStageKanitlar(pPlanlama?.kanit_dosyalari || [], 'planlama');
-      const uygulamaKanitlar = await resolveStageKanitlar(pUygulama?.kanit_dosyalari || [], 'uygulama');
-      const kontrolKanitlar = await resolveStageKanitlar(pKontrol?.kanit_dosyalari || [], 'kontrol');
-      const onlemKanitlar = await resolveStageKanitlar(pOnlem?.kanit_dosyalari || [], 'onlem');
+      const planlamaKanitlar: ResolvedEvidenceItem[] = [];
+      for (const entry of plan.stageItems.planlama) {
+        planlamaKanitlar.push(await resolveItemOnce(entry));
+      }
+      const uygulamaKanitlar: ResolvedEvidenceItem[] = [];
+      for (const entry of plan.stageItems.uygulama) {
+        uygulamaKanitlar.push(await resolveItemOnce(entry));
+      }
+      const kontrolKanitlar: ResolvedEvidenceItem[] = [];
+      for (const entry of plan.stageItems.kontrol) {
+        kontrolKanitlar.push(await resolveItemOnce(entry));
+      }
+      const onlemKanitlar: ResolvedEvidenceItem[] = [];
+      for (const entry of plan.stageItems.onlem) {
+        onlemKanitlar.push(await resolveItemOnce(entry));
+      }
 
-      // ÖDR içindeki resmi kanıt listesini (odr.kanitlar) çöz
-      const odrKanitlarRaw = Array.isArray(odr.kanitlar) ? [...odr.kanitlar] : [];
-
+      // ÖDR kanıtları aynı storageKey önbelleğinden yeniden kullanılır; yalnız PUKÖ'de olmayanlar 'odr' (5_ODR_Kanitlari) alır
       const odrKanitlar: ResolvedEvidenceItem[] = [];
-      for (let i = 0; i < odrKanitlarRaw.length; i++) {
-        const k = odrKanitlarRaw[i];
-        const target = resolveItemStorageTarget(k);
-        const rawUrl =
-          k?.url ||
-          k?.dosya_url ||
-          (target ? `/api/storage/${target.bucket}/${target.encodedFilePath}` : '');
-        const assignedNo = i + 1;
-        const authMeta = target ? authMetaByStorageKey.get(target.storageKey) : undefined;
-        const name = authMeta?.displayName || k?.name || `Kanıt ${assignedNo}`;
-        const detectedStage = detectStageFromUrl(rawUrl, 'odr');
-        const driveUrl = await driveManager.resolveEvidenceDriveUrl({
-          rawUrl,
-          displayName: name,
-          iaaKodu,
-          stage: detectedStage,
-          expectedVersion: authMeta?.version,
-        });
-        odrKanitlar.push({
-          no: assignedNo,
-          name,
-          originalUrl: rawUrl,
-          driveUrl,
-        });
+      for (const entry of plan.odrItems) {
+        odrKanitlar.push(await resolveItemOnce(entry));
       }
 
       const odrDate = formatTrDate(odr.olusturulma_tarihi);

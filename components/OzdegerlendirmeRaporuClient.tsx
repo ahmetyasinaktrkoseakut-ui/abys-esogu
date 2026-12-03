@@ -2,7 +2,7 @@
 
 import { useState, useEffect, use, useRef, useCallback } from 'react';
 import { supabase } from '@/lib/supabase/client';
-import { Loader2, Info, FileSignature, FileText, CheckCircle2, CheckCircle, FileSearch, Download, Save, Plus, Link as LinkIcon , AlertTriangle, X, ShieldAlert, FilePenLine } from 'lucide-react';
+import { Loader2, Info, FileSignature, FileText, CheckCircle2, CheckCircle, FileSearch, Download, Save, Plus, Link as LinkIcon , AlertTriangle, X, ShieldAlert, FilePenLine, RefreshCw } from 'lucide-react';
 import { degerlendirTekOdr, isHtmlContentEmpty, TekOdrDegerlendirmeSonucu } from '@/lib/pukoStresTesti';
 import {
   getirStresIstisnalari,
@@ -18,7 +18,14 @@ import { usePeriod } from '@/contexts/PeriodContext';
 import RichTextEditor, { RichTextEditorRef } from '@/components/RichTextEditor';
 import { validateFileSize, getAssignedLetter, toProxyStorageUrl, sanitizeReportHtmlLinks } from '@/lib/utils';
 import { validateUploadedFile } from '@/lib/fileValidation';
-import { applyRenameToEvidenceArray, resolveItemStorageTarget } from '@/lib/kanitAdlandirma';
+import { applyRenameToEvidenceArray, resolveItemStorageTarget, sanitizeEvidenceDisplayName } from '@/lib/kanitAdlandirma';
+import {
+  extractEvidenceIdentities,
+  PukoEditableStage,
+  reconcileOdrHtmlAfterEvidenceSync,
+  StaleHtmlLinkWarning,
+  syncOdrEvidenceListWithPuko,
+} from '@/lib/odrKanitSync';
 import KanitAdlandirModal from '@/components/KanitAdlandirModal';
 
 interface OzdegerlendirmeRaporuClientProps {
@@ -33,6 +40,7 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
   const [raporMetni, setRaporMetni] = useState('');
   const [raporMetniEn, setRaporMetniEn] = useState('');
   const [kanitlar, setKanitlar] = useState<any[]>([]);
+  const [baseEvidenceIdentities, setBaseEvidenceIdentities] = useState<string[]>([]);
   const [olgunlukPuani, setOlgunlukPuani] = useState<number | null>(null);
   
   const [isLoading, setIsLoading] = useState(true);
@@ -62,7 +70,14 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
   const [istisnaMap, setIstisnaMap] = useState<Map<string, StresIstisnaKaydi>>(new Map());
   const [rawStressCheck, setRawStressCheck] = useState<TekOdrDegerlendirmeSonucu | null>(null);
   const [newEvidenceName, setNewEvidenceName] = useState('');
+  const [selectedAttachStage, setSelectedAttachStage] = useState<PukoEditableStage | ''>('');
+  const [evidenceUploadError, setEvidenceUploadError] = useState<string | null>(null);
+  const [pendingUploadRetryContext, setPendingUploadRetryContext] = useState<Record<string, any> | null>(null);
   const [isUploadingInText, setIsUploadingInText] = useState(false);
+  const [isSyncingFromPuko, setIsSyncingFromPuko] = useState(false);
+  const [pukoSyncDiffBanner, setPukoSyncDiffBanner] = useState<{ added: number; removed: number } | null>(null);
+  const [staleHtmlLinkWarnings, setStaleHtmlLinkWarnings] = useState<StaleHtmlLinkWarning[]>([]);
+  const [hasUnsavedOdrEvidenceNotice, setHasUnsavedOdrEvidenceNotice] = useState(false);
   const [renameTargetDoc, setRenameTargetDoc] = useState<any>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -140,6 +155,7 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
         .limit(1)
         .maybeSingle();
         
+      let loadedKanitlar: any[] = [];
       if (raporData) {
         let cleanIcerik = raporData?.icerik ?? '';
         // Agresif temizlik
@@ -154,13 +170,15 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
         cleanIcerikEn = cleanIcerikEn.replace(/<hr\s*\/?>/gi, '');
         cleanIcerikEn = cleanIcerikEn.replace(/Olgunluk Düzeyi Puanı.*?\d\s*\/\s*\d/gi, '');
 
+        loadedKanitlar = Array.isArray(raporData?.kanitlar) ? raporData.kanitlar : [];
         setRaporMetni(sanitizeReportHtmlLinks(cleanIcerik, ''));
         setRaporMetniEn(sanitizeReportHtmlLinks(cleanIcerikEn, ''));
-        setKanitlar(raporData?.kanitlar ?? []);
+        setKanitlar(loadedKanitlar);
+        setBaseEvidenceIdentities(extractEvidenceIdentities(loadedKanitlar));
         const hasReportContent =
           !isHtmlContentEmpty(cleanIcerik) ||
           !isHtmlContentEmpty(cleanIcerikEn) ||
-          (Array.isArray(raporData?.kanitlar) && raporData.kanitlar.length > 0);
+          loadedKanitlar.length > 0;
         setRaporOlusturuldu(hasReportContent);
         setOnayDurumu(raporData?.onay_durumu || 'bekliyor');
         setRedNedeni(raporData?.red_nedeni);
@@ -168,6 +186,7 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
         setRaporMetni('');
         setRaporMetniEn('');
         setKanitlar([]);
+        setBaseEvidenceIdentities([]);
         setRaporOlusturuldu(false);
         setOnayDurumu('bekliyor');
         setRedNedeni(null);
@@ -175,10 +194,29 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
 
       // --- ACL & AUTHORITY LOGIC ---
       const now = new Date();
-      const { data: pukoData } = await supabase.from('puko_degerlendirmeleri').select('olgunluk_puani').eq('alt_olcut_id', resolvedParams.id).eq('donem_id', selectedPeriod.id);
+      const { data: pukoData } = await supabase
+        .from('puko_degerlendirmeleri')
+        .select('puko_asamasi, olgunluk_puani, kanit_dosyalari')
+        .eq('alt_olcut_id', resolvedParams.id)
+        .eq('donem_id', selectedPeriod.id);
       if (pukoData && pukoData.length > 0) {
-        setOlgunlukPuani(pukoData[0].olgunluk_puani);
+        const olgunlukRow = pukoData.find((r: any) => r.puko_asamasi === 'olgunluk') || pukoData[0];
+        if (olgunlukRow?.olgunluk_puani !== undefined) {
+          setOlgunlukPuani(olgunlukRow.olgunluk_puani);
+        }
+        const diff = syncOdrEvidenceListWithPuko({
+          currentOdrEvidences: loadedKanitlar,
+          pukoStages: pukoData,
+        });
+        if ((raporData || loadedKanitlar.length > 0) && (diff.addedItems.length > 0 || diff.removedItems.length > 0)) {
+          setPukoSyncDiffBanner({ added: diff.addedItems.length, removed: diff.removedItems.length });
+        } else {
+          setPukoSyncDiffBanner(null);
+        }
+      } else {
+        setPukoSyncDiffBanner(null);
       }
+      setHasUnsavedOdrEvidenceNotice(false);
 
       let accessLocked = false;
       
@@ -277,7 +315,7 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
   const handleRaporOlustur = async () => {
     // GÜVENLİK KİLİDİ: Kullanıcı onayı olmadan mevcut veriyi ezme
     if ((raporMetni && raporMetni.trim() !== '' && raporMetni !== '<p></p>') || (raporMetniEn && raporMetniEn.trim() !== '' && raporMetniEn !== '<p></p>')) {
-      const confirmReset = window.confirm("DİKKAT: Bu işlem editörde yaptığınız tüm manuel değişiklikleri (yazılar ve atıflar) SİLECEK ve metinleri önceki aşamalardaki ham verilerle baştan oluşturacaktır. Onaylıyor musunuz?");
+      const confirmReset = window.confirm(t('repull_confirm_overwrite'));
       if (!confirmReset) return;
     }
 
@@ -403,6 +441,8 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
       setRaporMetni(safeBirlesik);
       setRaporMetniEn(safeBirlesik);
       setKanitlar(uniqueKanitlar ?? []);
+      setPukoSyncDiffBanner(null);
+      setStaleHtmlLinkWarnings([]);
       setRaporOlusturuldu(true);
       
     } catch (err: any) {
@@ -418,8 +458,10 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
     try {
       if (!selectedPeriod) throw new Error("Aktif dönem seçili değil.");
       
-      const normalizedKanitlar = (kanitlar ?? []).map((k: any) => ({
+      const normalizedKanitlar = (kanitlar ?? []).map((k: any, idx: number) => ({
         ...k,
+        no: Number(k?.no ?? k?.evidence_no ?? idx + 1),
+        evidence_no: Number(k?.evidence_no ?? k?.no ?? idx + 1),
         ...(k?.url ? { url: toProxyStorageUrl(k.url, '') } : {}),
         ...(k?.annotated_url ? { annotated_url: toProxyStorageUrl(k.annotated_url, '') } : {}),
       }));
@@ -430,24 +472,39 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
         icerik: sanitizeReportHtmlLinks(raporMetni ?? '', ''),
         icerik_en: sanitizeReportHtmlLinks(raporMetniEn ?? '', ''),
         kanitlar: normalizedKanitlar,
-        onay_durumu: 'bekliyor',
-        red_nedeni: null,
+        base_evidence_identities: baseEvidenceIdentities,
       };
 
-      // Sunucu taraflı güvenli kayıt API'sini çağır (RLS ve yeni kayıt kısıtlarını güvenli şekilde aşar)
+      // Sunucu taraflı güvenli 3 yollu birleştirme ve full/evidence_only ayrımı yapan API
       const saveRes = await fetch('/api/rapor/kaydet', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(upsertData),
       });
 
+      const saveJson = await saveRes.json().catch(() => ({}));
       if (!saveRes.ok) {
-        const saveJson = await saveRes.json().catch(() => ({}));
+        if (saveRes.status === 409) {
+          setIsSaveConfirmModalOpen(false);
+        }
         throw new Error(saveJson.error || 'Rapor kaydedilemedi.');
       }
 
-      setOnayDurumu('bekliyor');
-      setRedNedeni(null);
+      const persistedKanitlar = Array.isArray(saveJson?.data?.kanitlar)
+        ? saveJson.data.kanitlar
+        : normalizedKanitlar;
+      setKanitlar(persistedKanitlar);
+      setBaseEvidenceIdentities(
+        Array.isArray(saveJson?.base_evidence_identities)
+          ? saveJson.base_evidence_identities
+          : extractEvidenceIdentities(persistedKanitlar)
+      );
+      if (saveJson?.data?.onay_durumu !== undefined) {
+        setOnayDurumu(saveJson.data.onay_durumu || 'bekliyor');
+        setRedNedeni(saveJson.data.red_nedeni ?? null);
+      }
+      setHasUnsavedOdrEvidenceNotice(false);
+      setPukoSyncDiffBanner(null);
       setIsSaveConfirmModalOpen(false);
 
       alert(t('save_success'));
@@ -456,6 +513,71 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
       alert(`${t('error_prefix')}${err.message}`);
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleSyncFromPuko = async () => {
+    if (isReadOnly || !selectedPeriod?.id) return;
+    setIsSyncingFromPuko(true);
+    try {
+      const { data: stageRows, error: stageErr } = await supabase
+        .from('puko_degerlendirmeleri')
+        .select('puko_asamasi, kanit_dosyalari')
+        .eq('alt_olcut_id', resolvedParams.id)
+        .eq('donem_id', selectedPeriod.id);
+
+      if (stageErr) throw stageErr;
+
+      const syncResult = syncOdrEvidenceListWithPuko({
+        currentOdrEvidences: kanitlar,
+        pukoStages: stageRows || [],
+      });
+
+      const trRec = reconcileOdrHtmlAfterEvidenceSync({
+        html: raporMetni,
+        lang: 'tr',
+        syncedKanitlar: syncResult.syncedKanitlar,
+        removedItems: syncResult.removedItems,
+      });
+      const enRec = reconcileOdrHtmlAfterEvidenceSync({
+        html: raporMetniEn,
+        lang: 'en',
+        syncedKanitlar: syncResult.syncedKanitlar,
+        removedItems: syncResult.removedItems,
+      });
+
+      if (trRec.updatedCitationCount > 0 || trRec.html !== raporMetni) {
+        setRaporMetni(trRec.html);
+        editorRef.current?.setHTML(trRec.html);
+      }
+      if (enRec.updatedCitationCount > 0 || enRec.html !== raporMetniEn) {
+        setRaporMetniEn(enRec.html);
+        editorEnRef.current?.setHTML(enRec.html);
+      }
+
+      setKanitlar(syncResult.syncedKanitlar);
+      setPukoSyncDiffBanner(null);
+
+      const combinedStale = [...trRec.staleLinksInHtml, ...enRec.staleLinksInHtml];
+      setStaleHtmlLinkWarnings(combinedStale);
+
+      const totalUpdatedCitations = trRec.updatedCitationCount + enRec.updatedCitationCount;
+      if (!syncResult.hasChanges && totalUpdatedCitations === 0 && combinedStale.length === 0) {
+        alert(t('sync_already_up_to_date'));
+      } else {
+        alert(
+          t('sync_success_summary', {
+            added: syncResult.addedItems.length,
+            removed: syncResult.removedItems.length,
+            updated: totalUpdatedCitations,
+          })
+        );
+      }
+    } catch (err: any) {
+      console.error('PUKÖ sync error:', err);
+      alert(`${t('error_prefix')}${err?.message || 'Kanıt eşitlemesi sırasında hata oluştu.'}`);
+    } finally {
+      setIsSyncingFromPuko(false);
     }
   };
 
@@ -797,26 +919,111 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
     }
   };
 
+  const applySuccessfulAttachResult = (uploadData: any) => {
+    const publicUrl = uploadData.url;
+    const attachedName = uploadData.name || newEvidenceName.trim();
+    const attachedEvidenceId = uploadData.evidence_id;
+
+    let nextList: any[];
+    let insertedIndex: number;
+
+    if (uploadData.odr_persisted && Array.isArray(uploadData.odr_kanitlar) && uploadData.odr_kanitlar.length > 0) {
+      nextList = uploadData.odr_kanitlar;
+      const matchIdx = nextList.findIndex(
+        (k: any) => k?.evidence_id === attachedEvidenceId || k?.url === publicUrl
+      );
+      insertedIndex = matchIdx >= 0 ? matchIdx + 1 : nextList.length;
+      setKanitlar(nextList);
+      setBaseEvidenceIdentities(
+        Array.isArray(uploadData.base_evidence_identities)
+          ? uploadData.base_evidence_identities
+          : extractEvidenceIdentities(nextList)
+      );
+      setHasUnsavedOdrEvidenceNotice(false);
+    } else {
+      const yeniKanit = {
+        evidence_id: attachedEvidenceId,
+        evidence_no: uploadData.odr_evidence_no ?? uploadData.puko_evidence_no ?? kanitlar.length + 1,
+        no: uploadData.odr_evidence_no ?? uploadData.puko_evidence_no ?? kanitlar.length + 1,
+        name: attachedName,
+        url: publicUrl,
+        storagePath: uploadData.storagePath,
+        bucket: uploadData.bucket,
+        puko_asamasi: uploadData.puko_asamasi || selectedAttachStage,
+        size: uploadData.size,
+      };
+      nextList = [...kanitlar, yeniKanit];
+      insertedIndex = nextList.length;
+      setKanitlar(nextList);
+      setHasUnsavedOdrEvidenceNotice(true);
+    }
+
+    // Yalnızca TR metnine [Kanıt N] atfı ekle; EN atfı kullanıcının + EN işlemi ve rapor kaydıyla sınırlıdır
+    const safeUrl = toProxyStorageUrl(publicUrl, '');
+    const evAttr = attachedEvidenceId ? ` data-evidence-id="${attachedEvidenceId}"` : '';
+    const anchorHTML = `&nbsp;<a${evAttr} href="${safeUrl}" rel="noopener noreferrer" style="color: #2563eb; font-weight: bold; text-decoration: underline; cursor: pointer;">[Kanıt ${insertedIndex}]</a>&nbsp;`;
+
+    if (editorRef.current) {
+      editorRef.current.insertContent(anchorHTML);
+    } else {
+      setRaporMetni(prev => (prev || '') + anchorHTML);
+    }
+
+    setPendingUploadRetryContext(null);
+    setEvidenceUploadError(null);
+    setIsEvidenceModalOpen(false);
+    setNewEvidenceName('');
+    setSelectedAttachStage('');
+    setPukoSyncDiffBanner(null);
+
+    if (uploadData.odr_persisted === false) {
+      alert(t('modal_unsaved_odr_notice'));
+    } else {
+      alert('Kanıt hem seçilen PUKÖ aşamasına hem ÖDR listesine eklendi ve Türkçe metne atıf yerleştirildi.');
+    }
+  };
+
   const handleFileUploadForInText = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    if (!event.target.files || event.target.files.length === 0 || !newEvidenceName.trim()) return;
-    
+    if (pendingUploadRetryContext) {
+      event.target.value = '';
+      setEvidenceUploadError(t('modal_unverified_notice'));
+      return;
+    }
+
+    if (!newEvidenceName.trim() || !selectedAttachStage) {
+      event.target.value = '';
+      setEvidenceUploadError(t('modal_missing_fields'));
+      return;
+    }
+
+    if (!event.target.files || event.target.files.length === 0) return;
+
     const file = event.target.files[0];
-    
-    // Güvenlik: Magic Byte, MIME, Uzantı, Çift Uzantı ve Boyut Denetimi
+
     const validation = await validateUploadedFile(file);
     if (!validation.valid) {
-      alert(validation.error);
+      setEvidenceUploadError(validation.error || t('upload_error'));
+      event.target.value = '';
+      return;
+    }
+
+    const fileExt = file.name.split('.').pop()?.toLowerCase() || '';
+    const nameCheck = sanitizeEvidenceDisplayName(newEvidenceName.trim(), fileExt ? `.${fileExt}` : '');
+    if (!nameCheck.valid) {
+      setEvidenceUploadError(nameCheck.error);
       event.target.value = '';
       return;
     }
 
     setIsUploadingInText(true);
+    setEvidenceUploadError(null);
     try {
-      // Sunucu taraflı güvenli yükleme (/api/storage/upload)
       const uploadFormData = new FormData();
       uploadFormData.append('file', file);
       uploadFormData.append('bucket', 'dokumanlar');
       uploadFormData.append('resource_type', 'ozdegerlendirme_raporu');
+      uploadFormData.append('puko_asamasi', selectedAttachStage);
+      uploadFormData.append('display_name', nameCheck.finalName);
       uploadFormData.append('alt_olcut_id', String(resolvedParams.id));
       if (selectedPeriod?.id) {
         uploadFormData.append('donem_id', String(selectedPeriod.id));
@@ -824,51 +1031,67 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
 
       const uploadRes = await fetch('/api/storage/upload', {
         method: 'POST',
-        body: uploadFormData
+        body: uploadFormData,
       });
 
-      const uploadData = await uploadRes.json();
+      const uploadData = await uploadRes.json().catch(() => ({}));
+      if (uploadRes.status === 202 && uploadData?.status === 'unverified' && uploadData?.retryContext) {
+        setPendingUploadRetryContext(uploadData.retryContext);
+        setEvidenceUploadError(uploadData.error || t('modal_unverified_notice'));
+        return;
+      }
+
       if (!uploadRes.ok || !uploadData.success) {
         throw new Error(uploadData.error || t('upload_error'));
       }
 
-      const publicUrl = uploadData.url;
-
-      const yeniKanit = { 
-        name: newEvidenceName, 
-        url: publicUrl, 
-        size: Math.round(file.size / 1024), 
-        manual: true 
-      };
-
-      const updatedKanitlar = [...kanitlar, yeniKanit];
-      setKanitlar(updatedKanitlar);
-      
-      // Metin içine ekle - [Kanıt X] formatında
-      const newIndex = updatedKanitlar.length;
-      const safeUrl = toProxyStorageUrl(publicUrl, '');
-      const anchorHTML = `&nbsp;<a href="${safeUrl}" rel="noopener noreferrer" style="color: #2563eb; font-weight: bold; text-decoration: underline; cursor: pointer;">[Kanıt ${newIndex}]</a>&nbsp;`;
-      
-      if (editorRef.current) {
-        editorRef.current.insertContent(anchorHTML);
-      } else {
-        setRaporMetni(prev => (prev || '') + anchorHTML);
-      }
-
-      setIsEvidenceModalOpen(false);
-      setNewEvidenceName('');
-      alert("Kanıt başarıyla yüklendi ve metne eklendi.");
+      applySuccessfulAttachResult(uploadData);
     } catch (error: any) {
       console.error('Upload error:', error);
-      alert(`Yükleme hatası: ${error.message}`);
+      setEvidenceUploadError(error?.message || t('upload_error'));
     } finally {
       setIsUploadingInText(false);
       if (event.target) event.target.value = '';
     }
   };
 
+  const handleRetryPendingAttach = async () => {
+    if (!pendingUploadRetryContext) return;
+    setIsUploadingInText(true);
+    setEvidenceUploadError(null);
+    try {
+      const res = await fetch('/api/storage/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pendingUploadRetryContext),
+      });
+      const json = await res.json().catch(() => ({}));
+
+      if (res.status === 202 && json?.status === 'unverified') {
+        if (json.retryContext) {
+          setPendingUploadRetryContext(json.retryContext);
+        }
+        setEvidenceUploadError(json.error || t('modal_unverified_notice'));
+        return;
+      }
+
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || t('upload_error'));
+      }
+
+      applySuccessfulAttachResult(json);
+    } catch (error: any) {
+      setEvidenceUploadError(error?.message || t('modal_unverified_notice'));
+    } finally {
+      setIsUploadingInText(false);
+    }
+  };
+
   const handleYeniKanitTanımla = () => {
     if (isReadOnly) return;
+    if (!pendingUploadRetryContext) {
+      setEvidenceUploadError(null);
+    }
     setIsEvidenceModalOpen(true);
   };
 
@@ -1067,18 +1290,75 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
             </div>
 
             <div className="p-8 lg:p-12 bg-white">
-              <h3 className="text-xl font-bold text-slate-800 mb-6 flex items-center justify-between border-b pb-4">
+              {hasUnsavedOdrEvidenceNotice && (
+                <div className="mb-4 p-4 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs font-semibold flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>{t('modal_unsaved_odr_notice')}</span>
+                </div>
+              )}
+
+              {pukoSyncDiffBanner && !isReadOnly && (
+                <div className="mb-4 p-4 rounded-xl border border-blue-200 bg-blue-50/90 text-blue-900 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <Info className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                    <span className="font-semibold">
+                      {t('sync_diff_banner', {
+                        added: pukoSyncDiffBanner.added,
+                        removed: pukoSyncDiffBanner.removed,
+                      })}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSyncFromPuko}
+                    disabled={isSyncingFromPuko}
+                    className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold shadow-sm transition-colors disabled:opacity-60"
+                  >
+                    {isSyncingFromPuko ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                    {isSyncingFromPuko ? t('sync_from_puko_running') : t('sync_from_puko_button')}
+                  </button>
+                </div>
+              )}
+
+              {staleHtmlLinkWarnings.length > 0 && (
+                <div className="mb-4 p-4 rounded-xl border border-red-200 bg-red-50 text-red-900 text-xs space-y-1.5">
+                  <div className="font-bold flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>{t('sync_stale_links_warning')}</span>
+                  </div>
+                  <ul className="list-disc list-inside pl-1 space-y-1">
+                    {staleHtmlLinkWarnings.map((w, idx) => (
+                      <li key={idx}>
+                        <span className="font-semibold">{w.label}</span> — {w.evidenceName}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <h3 className="text-xl font-bold text-slate-800 mb-6 flex flex-wrap items-center justify-between gap-3 border-b pb-4">
                 <div className="flex items-center gap-2">
                   <FileText className="w-6 h-6 text-blue-600" />
                   {t('evidence_list_title')}
                 </div>
                 {!isReadOnly && (
-                  <button 
-                    onClick={handleYeniKanitTanımla}
-                    className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl text-sm font-bold transition-all shadow-lg active:scale-95"
-                  >
-                    <Plus className="w-4 h-4" /> {t('add_new_evidence')}
-                  </button>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={handleSyncFromPuko}
+                      disabled={isSyncingFromPuko}
+                      className="flex items-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 px-4 py-2 rounded-xl text-sm font-bold transition-all disabled:opacity-60"
+                    >
+                      {isSyncingFromPuko ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                      {isSyncingFromPuko ? t('sync_from_puko_running') : t('sync_from_puko_button')}
+                    </button>
+                    <button
+                      onClick={handleYeniKanitTanımla}
+                      className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-xl text-sm font-bold transition-all shadow-lg active:scale-95"
+                    >
+                      <Plus className="w-4 h-4" /> {t('add_new_evidence')}
+                    </button>
+                  </div>
                 )}
               </h3>
               
@@ -1224,55 +1504,123 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
                 <Plus className="w-6 h-6 text-blue-600" />
                 Metin İçi Atıf / Kanıt Ekle
               </h3>
-              <button onClick={() => setIsEvidenceModalOpen(false)} className="p-2 hover:bg-white rounded-full transition-colors">
-                <LinkIcon className="w-5 h-5 text-slate-400 rotate-45" />
+              <button
+                type="button"
+                disabled={isUploadingInText}
+                onClick={() => setIsEvidenceModalOpen(false)}
+                className="p-2 hover:bg-white rounded-full transition-colors disabled:opacity-40"
+              >
+                <X className="w-5 h-5 text-slate-400" />
               </button>
             </div>
             
-            <div className="p-8 space-y-6">
+            <div className="p-8 space-y-5">
               <div className="space-y-2">
-                <label className="text-sm font-bold text-slate-700 uppercase tracking-wider">Kanıt Adı</label>
-                <input 
-                  type="text"
-                  value={newEvidenceName}
-                  onChange={(e) => setNewEvidenceName(e.target.value)}
-                  placeholder="Örn: 2023 Yılı Memnuniyet Anketi"
-                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-5 py-4 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all"
-                />
+                <label className="text-sm font-bold text-slate-700 uppercase tracking-wider">
+                  {t('modal_stage_label')} <span className="text-red-500">*</span>
+                </label>
+                <select
+                  value={selectedAttachStage}
+                  disabled={isUploadingInText || Boolean(pendingUploadRetryContext)}
+                  onChange={e => {
+                    setSelectedAttachStage(e.target.value as PukoEditableStage | '');
+                    if (evidenceUploadError) setEvidenceUploadError(null);
+                  }}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-4 py-3.5 text-sm font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all disabled:opacity-60"
+                >
+                  <option value="">{t('modal_stage_placeholder')}</option>
+                  <option value="planlama">{t('modal_stage_planlama')}</option>
+                  <option value="uygulama">{t('modal_stage_uygulama')}</option>
+                  <option value="kontrol">{t('modal_stage_kontrol')}</option>
+                  <option value="onlem">{t('modal_stage_onlem')}</option>
+                </select>
               </div>
 
               <div className="space-y-2">
-                <label className="text-sm font-bold text-slate-700 uppercase tracking-wider">Dosya Yükle (PDF/Word)</label>
-                <div 
-                  onClick={() => fileInputRef.current?.click()}
-                  className="w-full border-2 border-dashed border-slate-200 rounded-3xl p-8 flex flex-col items-center justify-center gap-3 cursor-pointer hover:border-blue-400 hover:bg-blue-50/50 transition-all group"
-                >
-                  <div className="p-4 bg-slate-100 rounded-2xl group-hover:bg-blue-100 transition-colors">
-                    <Plus className="w-8 h-8 text-slate-400 group-hover:text-blue-600" />
-                  </div>
-                  <span className="text-sm font-medium text-slate-500 group-hover:text-blue-700">Dosya seçmek için tıklayın</span>
-                  <input 
-                    type="file"
-                    ref={fileInputRef}
-                    onChange={handleFileUploadForInText}
-                    className="hidden"
-                    accept=".pdf,.doc,.docx"
-                  />
-                </div>
+                <label className="text-sm font-bold text-slate-700 uppercase tracking-wider">
+                  Kanıt Adı <span className="text-red-500">*</span>
+                </label>
+                <input 
+                  type="text"
+                  value={newEvidenceName}
+                  disabled={isUploadingInText || Boolean(pendingUploadRetryContext)}
+                  onChange={e => {
+                    setNewEvidenceName(e.target.value);
+                    if (evidenceUploadError) setEvidenceUploadError(null);
+                  }}
+                  placeholder="Örn: 2026 Yılı Memnuniyet Anketi"
+                  className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-5 py-3.5 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all disabled:opacity-60"
+                />
               </div>
+
+              {!pendingUploadRetryContext ? (
+                <div className="space-y-2">
+                  <label className="text-sm font-bold text-slate-700 uppercase tracking-wider">Dosya Yükle</label>
+                  <div
+                    onClick={() => {
+                      if (isUploadingInText) return;
+                      if (!newEvidenceName.trim() || !selectedAttachStage) {
+                        setEvidenceUploadError(t('modal_missing_fields'));
+                        return;
+                      }
+                      fileInputRef.current?.click();
+                    }}
+                    className={`w-full border-2 border-dashed border-slate-200 rounded-3xl p-7 flex flex-col items-center justify-center gap-3 transition-all group ${
+                      isUploadingInText
+                        ? 'opacity-60 cursor-not-allowed'
+                        : 'cursor-pointer hover:border-blue-400 hover:bg-blue-50/50'
+                    }`}
+                  >
+                    <div className="p-3.5 bg-slate-100 rounded-2xl group-hover:bg-blue-100 transition-colors">
+                      <Plus className="w-7 h-7 text-slate-400 group-hover:text-blue-600" />
+                    </div>
+                    <span className="text-sm font-medium text-slate-500 group-hover:text-blue-700">
+                      Dosya seçmek için tıklayın
+                    </span>
+                    <input
+                      type="file"
+                      ref={fileInputRef}
+                      disabled={isUploadingInText}
+                      onChange={handleFileUploadForInText}
+                      className="hidden"
+                      accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.txt,.csv,.png,.jpg,.jpeg,.webp"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-3">
+                  <p className="text-xs font-bold text-amber-900">{t('modal_unverified_notice')}</p>
+                  <button
+                    type="button"
+                    disabled={isUploadingInText}
+                    onClick={handleRetryPendingAttach}
+                    className="w-full py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-colors disabled:opacity-60"
+                  >
+                    {t('modal_retry_verify_button')}
+                  </button>
+                </div>
+              )}
+
+              {evidenceUploadError && (
+                <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-semibold text-red-700">
+                  {evidenceUploadError}
+                </div>
+              )}
 
               {isUploadingInText && (
                 <div className="flex items-center justify-center gap-3 text-blue-600 font-bold py-4 bg-blue-50 rounded-2xl border border-blue-100">
                   <Loader2 className="w-5 h-5 animate-spin" />
-                  Dosya Yükleniyor ve Atıf Oluşturuluyor...
+                  Dosya İşleniyor...
                 </div>
               )}
             </div>
 
             <div className="p-6 bg-slate-50 border-t border-slate-100 flex justify-end">
-              <button 
+              <button
+                type="button"
+                disabled={isUploadingInText}
                 onClick={() => setIsEvidenceModalOpen(false)}
-                className="px-6 py-3 text-slate-600 font-bold hover:text-slate-800 transition-colors"
+                className="px-6 py-3 text-slate-600 font-bold hover:text-slate-800 transition-colors disabled:opacity-40"
               >
                 Vazgeç
               </button>
@@ -1403,7 +1751,11 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
           altOlcutId={resolvedParams.id}
           evidenceItem={renameTargetDoc}
           onRenamed={({ storageKey, newName }) => {
-            setKanitlar(prev => applyRenameToEvidenceArray(prev, storageKey, newName).updatedItems);
+            setKanitlar(prev => {
+              const next = applyRenameToEvidenceArray(prev, storageKey, newName).updatedItems;
+              setBaseEvidenceIdentities(extractEvidenceIdentities(next));
+              return next;
+            });
           }}
         />
       )}

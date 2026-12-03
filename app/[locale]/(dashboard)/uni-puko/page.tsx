@@ -3,6 +3,7 @@ import { createClient as createAdminClient } from '@supabase/supabase-js';
 import UniPukoClient, { UniPukoCriterionItem } from '@/components/UniPukoClient';
 import { getYokakMappingForIaa } from '@/lib/uni-puko/iaa-yokak-mapping';
 import { normalizeStorageKey } from '@/lib/uni-puko/drive-service';
+import { resolveItemStorageTarget } from '@/lib/kanitAdlandirma';
 
 export const dynamic = 'force-dynamic';
 
@@ -151,12 +152,18 @@ export default async function UniPukoPage() {
 
       const uniqueKeys = new Set<string>();
       (Array.isArray(odr.kanitlar) ? odr.kanitlar : []).forEach((k: any) => {
-        const sKey = normalizeStorageKey(k?.url || '') || (k?.url || '').trim();
+        const sKey =
+          resolveItemStorageTarget(k)?.storageKey ||
+          normalizeStorageKey(k?.url || '') ||
+          (k?.url || '').trim();
         if (sKey) uniqueKeys.add(sKey);
       });
       pukos.forEach(p => {
         (Array.isArray(p.kanit_dosyalari) ? p.kanit_dosyalari : []).forEach((k: any) => {
-          const sKey = normalizeStorageKey(k?.url || '') || (k?.url || '').trim();
+          const sKey =
+            resolveItemStorageTarget(k)?.storageKey ||
+            normalizeStorageKey(k?.url || '') ||
+            (k?.url || '').trim();
           if (sKey) uniqueKeys.add(sKey);
         });
       });

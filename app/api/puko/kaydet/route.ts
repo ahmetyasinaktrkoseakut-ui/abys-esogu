@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { logAction } from '@/lib/logger';
 import { executeWithLockRetry, RETRYABLE_PG_LOCK_CODES } from '@/lib/kanitAdlandirma';
 import {
+  buildPukoSaveRpcPayload,
   determinePukoSaveMode,
   extractEvidenceIdentities,
   validateBaseEvidenceIdentitiesPayload,
@@ -95,31 +96,28 @@ export async function POST(request: Request) {
       );
     }
 
-    // 3. Atomik 3 yollu PUKÖ kanıt birleştirme RPC'si
+    // 3. Atomik 3 yollu PUKÖ kanıt birleştirme + gerçek içerik değişikliğinde durum sıfırlama RPC'si
+    const rpcPayloadArgs = buildPukoSaveRpcPayload({
+      donemId: safeDonemId,
+      altOlcutId: parsedAltOlcutId,
+      stage,
+      clientKanitlar,
+      baseIdentities: baseCheck.identities,
+      saveMode,
+      incoming: {
+        aciklama,
+        risk_analizi,
+        ust_birim_onerileri,
+      },
+      userId,
+      isAdmin,
+    });
     const rpcResult = await executeWithLockRetry(async () => {
       const controller = new AbortController();
       const timeoutHandle = setTimeout(() => controller.abort(), RPC_ABORT_TIMEOUT_MS);
       try {
         return await supabaseAdmin
-          .rpc('save_puko_with_evidence_merge', {
-            p_donem_id: safeDonemId,
-            p_alt_olcut_id: parsedAltOlcutId,
-            p_puko_asamasi: stage,
-            p_client_kanitlar: clientKanitlar,
-            p_base_identities: baseCheck.identities,
-            p_save_mode: saveMode,
-            p_aciklama: saveMode === 'full' ? aciklama ?? existingRecord?.aciklama ?? '' : null,
-            p_risk_analizi:
-              saveMode === 'full' && risk_analizi !== undefined ? risk_analizi : null,
-            p_update_risk_analizi: saveMode === 'full' && risk_analizi !== undefined,
-            p_ust_birim_onerileri:
-              saveMode === 'full' && ust_birim_onerileri !== undefined
-                ? ust_birim_onerileri
-                : null,
-            p_update_ust_birim: saveMode === 'full' && ust_birim_onerileri !== undefined,
-            p_user_id: userId,
-            p_is_admin: isAdmin,
-          })
+          .rpc('save_puko_with_evidence_merge', rpcPayloadArgs)
           .abortSignal(controller.signal);
       } finally {
         clearTimeout(timeoutHandle);

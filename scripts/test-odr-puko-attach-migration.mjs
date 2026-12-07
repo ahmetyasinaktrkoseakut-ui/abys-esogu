@@ -11,6 +11,10 @@ const MIGRATION_20261203_PATH = path.resolve(
   process.cwd(),
   'supabase/migrations/20261203_odr_puko_evidence_attach_atomic.sql'
 );
+const MIGRATION_20261207_PATH = path.resolve(
+  process.cwd(),
+  'supabase/migrations/20261207_odr_puko_reset_status_on_content_change.sql'
+);
 
 const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL || '';
 const TEST_DATABASE_NAME = process.env.TEST_DATABASE_NAME || '';
@@ -204,6 +208,7 @@ async function runTests() {
 
   const sql20261201 = fs.readFileSync(MIGRATION_20261201_PATH, 'utf8');
   const sql20261203 = fs.readFileSync(MIGRATION_20261203_PATH, 'utf8');
+  const sql20261207 = fs.readFileSync(MIGRATION_20261207_PATH, 'utf8');
 
   const client = new Client({ connectionString: TEST_DATABASE_URL });
   await client.connect();
@@ -216,10 +221,12 @@ async function runTests() {
     await setupRepresentativeSchema(client);
     await client.query(sql20261201);
     await client.query(sql20261203);
-    // Re-run both for idempotency
+    await client.query(sql20261207);
+    // Re-run all three for idempotency
     await client.query(sql20261201);
     await client.query(sql20261203);
-    console.log('PASS [1] Representative schema + 20261201 + 20261203 migrations ran cleanly (idempotent).');
+    await client.query(sql20261207);
+    console.log('PASS [1] Representative schema + 20261201 + 20261203 + 20261207 migrations ran cleanly (idempotent).');
 
     const donemActiveId = '11111111-1111-4111-8111-111111111111';
     const donemSealedId = '22222222-2222-4222-8222-222222222222';
@@ -509,7 +516,15 @@ async function runTests() {
       'Explicit deletion of ev-attach-1 applied AND concurrent ev-attach-3 preserved AND external URL added'
     );
 
-    // Full save updates text while preserving onay_durumu = 'onaylandi'
+    // Full save with REAL content change resets onay_durumu = 'bekliyor' & red_nedeni = NULL + same-scope PUKÖ rows to 'Beklemede'
+    await client.query(
+      `UPDATE public.ozdegerlendirme_raporlari SET red_nedeni = 'Eski red nedeni' WHERE id = $1`,
+      [odrId]
+    );
+    await client.query(
+      `UPDATE public.puko_degerlendirmeleri SET durum = 'Onaylandı', red_nedeni = 'Eski puko nedeni' WHERE alt_olcut_id = 34 AND donem_id = $1`,
+      [donemActiveId]
+    );
     const odrFullRes = await client.query(
       `SELECT public.save_odr_with_evidence_merge($1::uuid, $2::integer, $3::jsonb, $4::jsonb, $5::text, $6::text, $7::text, NULL, NULL, false, false, false) AS res`,
       [
@@ -526,8 +541,18 @@ async function runTests() {
         '<p>Updated EN Text</p>',
       ]
     );
+    assert.equal(odrFullRes.rows[0].res.content_changed, true);
     assert.equal(odrFullRes.rows[0].res.data.icerik, '<p>Guncel TR Metin</p>');
-    assert.equal(odrFullRes.rows[0].res.data.onay_durumu, 'onaylandi', 'full save must preserve onay_durumu');
+    assert.equal(odrFullRes.rows[0].res.data.onay_durumu, 'bekliyor', 'full save with real content change must reset onay_durumu to bekliyor');
+    assert.equal(odrFullRes.rows[0].res.data.red_nedeni, null, 'full save with real content change must clear red_nedeni');
+    const pukoAfterOdrEdit = (
+      await client.query(
+        `SELECT durum, red_nedeni FROM public.puko_degerlendirmeleri WHERE alt_olcut_id = 34 AND donem_id = $1 AND puko_asamasi = 'uygulama'`,
+        [donemActiveId]
+      )
+    ).rows[0];
+    assert.equal(pukoAfterOdrEdit.durum, 'Beklemede');
+    assert.equal(pukoAfterOdrEdit.red_nedeni, null);
 
     // Stale/missing base_evidence_identities must raise E_EVIDENCE_CONFLICT and NOT write
     await assert.rejects(
@@ -588,9 +613,9 @@ async function runTests() {
     ).rows[0];
     assert.deepEqual(odrAfterEmptyBase, odrBeforeEmptyBase, 'ODR empty-base conflict must not write any fields');
     console.log('PASS [5a] ODR non-empty DB evidence + empty base returned conflict without changing row.');
-    // PUKÖ save_puko_with_evidence_merge: stale client preserves ev-attach-3 while deleting ev-attach-1; preserves durum
+    // PUKÖ save_puko_with_evidence_merge: stale client preserves ev-attach-3 while deleting ev-attach-1; real content change resets durum to Beklemede
     await client.query(
-      `UPDATE public.puko_degerlendirmeleri SET durum = 'Onaylandı' WHERE alt_olcut_id = 34 AND donem_id = $1 AND puko_asamasi = 'uygulama'`,
+      `UPDATE public.puko_degerlendirmeleri SET durum = 'Onaylandı', red_nedeni = 'Eski neden' WHERE alt_olcut_id = 34 AND donem_id = $1 AND puko_asamasi = 'uygulama'`,
       [donemActiveId]
     );
     const pukoMergeRes = await client.query(
@@ -614,8 +639,10 @@ async function runTests() {
       ]
     );
     const mergedPuko = pukoMergeRes.rows[0].res.data;
+    assert.equal(pukoMergeRes.rows[0].res.content_changed, true);
     assert.equal(mergedPuko.aciklama, '<p>Yeni PUKO aciklamasi</p>');
-    assert.equal(mergedPuko.durum, 'Onaylandı', 'PUKÖ save must preserve existing durum');
+    assert.equal(mergedPuko.durum, 'Beklemede', 'PUKÖ full save with real content change must reset durum to Beklemede');
+    assert.equal(mergedPuko.red_nedeni, null, 'PUKÖ full save with real content change must clear red_nedeni');
     assert.deepEqual(
       mergedPuko.kanit_dosyalari.map(k => k.name),
       ['Ikinci Kanit.pdf', 'Ucuncu Kanit.pdf'],
@@ -665,7 +692,7 @@ async function runTests() {
     assert.equal(pukoEvOnly.rows[0].res.data.aciklama, '<p>Yeni PUKO aciklamasi</p>');
     console.log('PASS [5] 3-way merge (ÖDR + PUKÖ), evidence_only/full modes, status preservation & 409 conflicts verified.');
 
-    // 6. Verify function privileges
+    // 6. Verify function privileges (including new set_odr_and_puko_approval_status)
     const privRes = await client.query(`
       SELECT
         has_function_privilege('anon', 'public.attach_odr_evidence_to_puko(uuid,integer,text,text,text,text,text,text,integer,bigint,text,text,uuid,boolean)', 'EXECUTE') AS anon_attach,
@@ -674,7 +701,10 @@ async function runTests() {
         has_function_privilege('anon', 'public.save_odr_with_evidence_merge(uuid,integer,jsonb,jsonb,text,text,text,text,text,boolean,boolean,boolean)', 'EXECUTE') AS anon_odr,
         has_function_privilege('service_role', 'public.save_odr_with_evidence_merge(uuid,integer,jsonb,jsonb,text,text,text,text,text,boolean,boolean,boolean)', 'EXECUTE') AS svc_odr,
         has_function_privilege('authenticated', 'public.save_puko_with_evidence_merge(uuid,integer,text,jsonb,jsonb,text,text,text,boolean,jsonb,boolean,uuid,boolean)', 'EXECUTE') AS auth_puko,
-        has_function_privilege('service_role', 'public.save_puko_with_evidence_merge(uuid,integer,text,jsonb,jsonb,text,text,text,boolean,jsonb,boolean,uuid,boolean)', 'EXECUTE') AS svc_puko
+        has_function_privilege('service_role', 'public.save_puko_with_evidence_merge(uuid,integer,text,jsonb,jsonb,text,text,text,boolean,jsonb,boolean,uuid,boolean)', 'EXECUTE') AS svc_puko,
+        has_function_privilege('anon', 'public.set_odr_and_puko_approval_status(uuid,integer,text,uuid,text)', 'EXECUTE') AS anon_app,
+        has_function_privilege('authenticated', 'public.set_odr_and_puko_approval_status(uuid,integer,text,uuid,text)', 'EXECUTE') AS auth_app,
+        has_function_privilege('service_role', 'public.set_odr_and_puko_approval_status(uuid,integer,text,uuid,text)', 'EXECUTE') AS svc_app
     `);
     assert.equal(privRes.rows[0].anon_attach, false);
     assert.equal(privRes.rows[0].auth_attach, false);
@@ -683,7 +713,399 @@ async function runTests() {
     assert.equal(privRes.rows[0].svc_odr, true);
     assert.equal(privRes.rows[0].auth_puko, false);
     assert.equal(privRes.rows[0].svc_puko, true);
+    assert.equal(privRes.rows[0].anon_app, false);
+    assert.equal(privRes.rows[0].auth_app, false);
+    assert.equal(privRes.rows[0].svc_app, true);
     console.log('PASS [6] Function EXECUTE privileges verified (service_role only).');
+
+    // 7. Comprehensive 20261207 acceptance tests:
+    //    - Rejected & Approved ÖDR content reset + scope isolation (all stages of criterion+period only)
+    //    - Unchanged full / evidence_only / new INSERT preservation
+    //    - Partial concurrent survey / risk updates preserving concurrent text
+    //    - PUKÖ ON CONFLICT fallback concurrent test (2 pg clients)
+    //    - Bidirectional concurrent collision: approve/reject vs content edit (2 pg clients)
+    //    - Atomic approval RPC: scope mismatch, period guards, duplicates, partial-drift resync
+
+    // Seed out-of-scope records (criterion 35 same period + criterion 34 inactive period)
+    const odrOtherCritId = '66666666-6666-4666-8666-666666666666';
+    const odrOtherPeriodId = '77777777-7777-4777-8777-777777777777';
+    await client.query(
+      `INSERT INTO public.puko_degerlendirmeleri (alt_olcut_id, donem_id, puko_asamasi, aciklama, durum, red_nedeni)
+       VALUES
+         (34, $1, 'planlama', 'Planlama aciklama', 'Onaylandı', NULL),
+         (34, $1, 'kontrol', 'Kontrol aciklama', 'Reddedildi', 'Kontrol reddi'),
+         (35, $1, 'uygulama', 'Baska olcut', 'Onaylandı', NULL),
+         (34, $2, 'uygulama', 'Pasif donem', 'Onaylandı', NULL)
+       ON CONFLICT (alt_olcut_id, puko_asamasi, donem_id) DO UPDATE SET durum = EXCLUDED.durum, red_nedeni = EXCLUDED.red_nedeni`,
+      [donemActiveId, donemInactiveId]
+    );
+    await client.query(
+      `INSERT INTO public.ozdegerlendirme_raporlari (id, alt_olcut_id, donem_id, icerik, icerik_en, onay_durumu, red_nedeni)
+       VALUES
+         ($1, '35', $3, '<p>Baska olcut</p>', '<p>Other</p>', 'onaylandi', NULL),
+         ($2, '34', $4, '<p>Pasif donem</p>', '<p>Inactive</p>', 'onaylandi', NULL)`,
+      [odrOtherCritId, odrOtherPeriodId, donemActiveId, donemInactiveId]
+    );
+
+    // 7a. New PUKÖ insert -> 'Taslak'; New ÖDR insert -> 'bekliyor' without touching existing PUKÖ rows
+    const newPukoRes = await client.query(
+      `SELECT public.save_puko_with_evidence_merge($1::uuid, 35, 'planlama', '[]'::jsonb, '[]'::jsonb, 'full', '<p>Yeni planlama</p>', NULL, false, NULL, false, $2::uuid, false) AS res`,
+      [donemActiveId, userId]
+    );
+    assert.equal(newPukoRes.rows[0].res.created, true);
+    assert.equal(newPukoRes.rows[0].res.data.durum, 'Taslak');
+
+    await client.query(`DELETE FROM public.ozdegerlendirme_raporlari WHERE alt_olcut_id = '35' AND donem_id = $1`, [donemActiveId]);
+    const newOdrCrit35 = await client.query(
+      `SELECT public.save_odr_with_evidence_merge($1::uuid, 35, '[]'::jsonb, '[]'::jsonb, 'full', '<p>Ilk 35 ODR</p>', '<p>First 35 EN</p>', NULL, NULL, false, false, false) AS res`,
+      [donemActiveId]
+    );
+    assert.equal(newOdrCrit35.rows[0].res.created, true);
+    assert.equal(newOdrCrit35.rows[0].res.data.onay_durumu, 'bekliyor');
+    const puko35AfterNewOdr = (
+      await client.query(
+        `SELECT durum FROM public.puko_degerlendirmeleri WHERE alt_olcut_id = 35 AND donem_id = $1 AND puko_asamasi = 'uygulama'`,
+        [donemActiveId]
+      )
+    ).rows[0];
+    assert.equal(puko35AfterNewOdr.durum, 'Onaylandı', 'Brand-new ÖDR INSERT must not reset existing PUKÖ');
+    await client.query(
+      `UPDATE public.ozdegerlendirme_raporlari SET id = $1, onay_durumu = 'onaylandi' WHERE alt_olcut_id = '35' AND donem_id = $2`,
+      [odrOtherCritId, donemActiveId]
+    );
+
+    // Also test rejected PUKÖ real content change -> Beklemede + red_nedeni NULL, and evidence_only preserving rejected PUKÖ/ÖDR
+    const rejPukoEdit = await client.query(
+      `SELECT public.save_puko_with_evidence_merge($1::uuid, 34, 'kontrol', '[]'::jsonb, '[]'::jsonb, 'full', 'Kontrol guncel aciklama', NULL, false, NULL, false, $2::uuid, false) AS res`,
+      [donemActiveId, userId]
+    );
+    assert.equal(rejPukoEdit.rows[0].res.data.durum, 'Beklemede');
+    assert.equal(rejPukoEdit.rows[0].res.data.red_nedeni, null);
+
+    // 7b. Rejected ÖDR real content change resets ÖDR & ALL existing PUKÖ stages of criterion 34 (active period)
+    await client.query(
+      `UPDATE public.ozdegerlendirme_raporlari SET onay_durumu = 'reddedildi', red_nedeni = 'Duzeltme gerekli' WHERE id = $1`,
+      [odrId]
+    );
+    const rejectEditRes = await client.query(
+      `SELECT public.save_odr_with_evidence_merge($1::uuid, 34, $2::jsonb, $3::jsonb, 'full', '<p>Duzeltilmis TR</p>', '<p>Updated EN Text</p>', NULL, NULL, false, false, false) AS res`,
+      [
+        donemActiveId,
+        JSON.stringify(mergedOdr.kanitlar),
+        JSON.stringify(['id:ev-attach-2', 'id:ev-attach-3', 'url:https://ilahiyat.ogu.edu.tr/duyuru']),
+      ]
+    );
+    assert.equal(rejectEditRes.rows[0].res.data.onay_durumu, 'bekliyor');
+    assert.equal(rejectEditRes.rows[0].res.data.red_nedeni, null);
+    const crit34StagesAfterOdr = (
+      await client.query(
+        `SELECT puko_asamasi, durum, red_nedeni FROM public.puko_degerlendirmeleri WHERE alt_olcut_id = 34 AND donem_id = $1 ORDER BY puko_asamasi`,
+        [donemActiveId]
+      )
+    ).rows;
+    assert.equal(crit34StagesAfterOdr.length, 3);
+    for (const st of crit34StagesAfterOdr) {
+      assert.equal(st.durum, 'Beklemede', `Stage ${st.puko_asamasi} must reset to Beklemede`);
+      assert.equal(st.red_nedeni, null);
+    }
+
+    // Verify out-of-scope records were NOT touched
+    const outOfScopeCheck = await client.query(
+      `SELECT
+        (SELECT onay_durumu FROM public.ozdegerlendirme_raporlari WHERE id = $1) AS odr35,
+        (SELECT onay_durumu FROM public.ozdegerlendirme_raporlari WHERE id = $2) AS odr_inactive,
+        (SELECT durum FROM public.puko_degerlendirmeleri WHERE alt_olcut_id = 35 AND donem_id = $3 AND puko_asamasi = 'uygulama') AS puko35,
+        (SELECT durum FROM public.puko_degerlendirmeleri WHERE alt_olcut_id = 34 AND donem_id = $4 AND puko_asamasi = 'uygulama') AS puko_inactive`,
+      [odrOtherCritId, odrOtherPeriodId, donemActiveId, donemInactiveId]
+    );
+    assert.equal(outOfScopeCheck.rows[0].odr35, 'onaylandi');
+    assert.equal(outOfScopeCheck.rows[0].odr_inactive, 'onaylandi');
+    assert.equal(outOfScopeCheck.rows[0].puko35, 'Onaylandı');
+    assert.equal(outOfScopeCheck.rows[0].puko_inactive, 'Onaylandı');
+
+    // 7c. Unchanged 'full' ÖDR & PUKÖ preserve existing status/red_nedeni
+    await client.query(
+      `UPDATE public.ozdegerlendirme_raporlari SET onay_durumu = 'onaylandi', red_nedeni = NULL WHERE id = $1`,
+      [odrId]
+    );
+    await client.query(
+      `UPDATE public.puko_degerlendirmeleri SET durum = 'Onaylandı', red_nedeni = NULL WHERE alt_olcut_id = 34 AND donem_id = $1`,
+      [donemActiveId]
+    );
+    const unchangedOdrFull = await client.query(
+      `SELECT public.save_odr_with_evidence_merge($1::uuid, 34, $2::jsonb, $3::jsonb, 'full', '<p>Duzeltilmis TR</p>', '<p>Updated EN Text</p>', NULL, NULL, false, false, false) AS res`,
+      [
+        donemActiveId,
+        JSON.stringify(mergedOdr.kanitlar),
+        JSON.stringify(['id:ev-attach-2', 'id:ev-attach-3', 'url:https://ilahiyat.ogu.edu.tr/duyuru']),
+      ]
+    );
+    assert.equal(unchangedOdrFull.rows[0].res.content_changed, false);
+    assert.equal(unchangedOdrFull.rows[0].res.data.onay_durumu, 'onaylandi');
+
+    const unchangedPukoFull = await client.query(
+      `SELECT public.save_puko_with_evidence_merge($1::uuid, 34, 'uygulama', $2::jsonb, $3::jsonb, 'full', '<p>Yeni PUKO aciklamasi</p>', NULL, false, NULL, false, $4::uuid, false) AS res`,
+      [
+        donemActiveId,
+        JSON.stringify(mergedPuko.kanit_dosyalari),
+        JSON.stringify(['id:ev-attach-2', 'id:ev-attach-3']),
+        userId,
+      ]
+    );
+    assert.equal(unchangedPukoFull.rows[0].res.content_changed, false);
+    assert.equal(unchangedPukoFull.rows[0].res.data.durum, 'Onaylandı');
+
+    // 7d. Partial concurrent survey update preserves DB icerik & partial PUKÖ risk update preserves DB aciklama
+    const partialOdrRes = await client.query(
+      `SELECT public.save_odr_with_evidence_merge($1::uuid, 34, $2::jsonb, $3::jsonb, 'full', NULL, NULL, 'Birim Anket Degerlendirmesi v1', NULL, true, false, false) AS res`,
+      [
+        donemActiveId,
+        JSON.stringify(mergedOdr.kanitlar),
+        JSON.stringify(['id:ev-attach-2', 'id:ev-attach-3', 'url:https://ilahiyat.ogu.edu.tr/duyuru']),
+      ]
+    );
+    assert.equal(partialOdrRes.rows[0].res.data.icerik, '<p>Duzeltilmis TR</p>', 'NULL p_icerik must preserve live DB icerik');
+    assert.equal(partialOdrRes.rows[0].res.data.birim_anket_degerlendirmesi, 'Birim Anket Degerlendirmesi v1');
+    assert.equal(partialOdrRes.rows[0].res.data.onay_durumu, 'bekliyor');
+
+    await client.query(
+      `UPDATE public.puko_degerlendirmeleri SET durum = 'Onaylandı', red_nedeni = NULL WHERE alt_olcut_id = 34 AND donem_id = $1 AND puko_asamasi = 'uygulama'`,
+      [donemActiveId]
+    );
+    const partialPukoRes = await client.query(
+      `SELECT public.save_puko_with_evidence_merge($1::uuid, 34, 'uygulama', $2::jsonb, $3::jsonb, 'full', NULL, 'Guncel risk notu', true, NULL, false, $4::uuid, false) AS res`,
+      [
+        donemActiveId,
+        JSON.stringify(mergedPuko.kanit_dosyalari),
+        JSON.stringify(['id:ev-attach-2', 'id:ev-attach-3']),
+        userId,
+      ]
+    );
+    assert.equal(partialPukoRes.rows[0].res.data.aciklama, '<p>Yeni PUKO aciklamasi</p>', 'NULL p_aciklama must preserve live DB aciklama');
+    assert.equal(partialPukoRes.rows[0].res.data.risk_analizi, 'Guncel risk notu');
+    assert.equal(partialPukoRes.rows[0].res.data.durum, 'Beklemede');
+
+    // 7e. Atomic approval RPC checks: scope mismatch, missing report, period guards, duplicate & partial drift resync
+    await assert.rejects(
+      () =>
+        client.query(
+          `SELECT public.set_odr_and_puko_approval_status($1::uuid, 35, 'approve', $2::uuid, NULL)`,
+          [donemActiveId, odrId]
+        ),
+      /E_ODR_SCOPE_MISMATCH/
+    );
+    await assert.rejects(
+      () =>
+        client.query(
+          `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'approve', '99999999-9999-4999-8999-999999999999'::uuid, NULL)`,
+          [donemActiveId]
+        ),
+      /E_ODR_NOT_FOUND/
+    );
+    await assert.rejects(
+      () =>
+        client.query(
+          `SELECT public.set_odr_and_puko_approval_status('88888888-8888-4888-8888-888888888888'::uuid, 34, 'approve', NULL, NULL)`
+        ),
+      /E_PERIOD_NOT_FOUND/
+    );
+    await assert.rejects(
+      () =>
+        client.query(
+          `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'approve', NULL, NULL)`,
+          [donemInactiveId]
+        ),
+      /E_PERIOD_INACTIVE/
+    );
+    await assert.rejects(
+      () =>
+        client.query(
+          `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'approve', NULL, NULL)`,
+          [donemSealedId]
+        ),
+      /E_PERIOD_SEALED/
+    );
+
+    const app1 = (
+      await client.query(
+        `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'approve', $2::uuid, NULL) AS res`,
+        [donemActiveId, odrId]
+      )
+    ).rows[0].res;
+    assert.equal(app1.duplicate, false);
+    assert.equal(app1.odr.onay_durumu, 'onaylandi');
+    assert.equal(app1.updated_puko_count, 3);
+
+    const appDup = (
+      await client.query(
+        `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'approve', $2::uuid, NULL) AS res`,
+        [donemActiveId, odrId]
+      )
+    ).rows[0].res;
+    assert.equal(appDup.duplicate, true);
+    assert.equal(appDup.updated_puko_count, 0);
+
+    // Partial drift on one PUKÖ stage must NOT be treated as duplicate
+    await client.query(
+      `UPDATE public.puko_degerlendirmeleri SET durum = 'Beklemede' WHERE alt_olcut_id = 34 AND donem_id = $1 AND puko_asamasi = 'kontrol'`,
+      [donemActiveId]
+    );
+    const appResync = (
+      await client.query(
+        `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'approve', $2::uuid, NULL) AS res`,
+        [donemActiveId, odrId]
+      )
+    ).rows[0].res;
+    assert.equal(appResync.duplicate, false, 'Partial drift in PUKÖ must resync, not duplicate');
+
+    const rej1 = (
+      await client.query(
+        `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'reject', $2::uuid, 'Eksik tablo verisi') AS res`,
+        [donemActiveId, odrId]
+      )
+    ).rows[0].res;
+    assert.equal(rej1.duplicate, false);
+    assert.equal(rej1.odr.onay_durumu, 'reddedildi');
+    assert.equal(rej1.odr.red_nedeni, 'Eksik tablo verisi');
+
+    const rejDup = (
+      await client.query(
+        `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'reject', $2::uuid, 'Eksik tablo verisi') AS res`,
+        [donemActiveId, odrId]
+      )
+    ).rows[0].res;
+    assert.equal(rejDup.duplicate, true);
+    assert.equal(rejDup.updated_puko_count, 0);
+
+    // 7f. Concurrent 2-client tests: ON CONFLICT fallback in PUKÖ + bidirectional approve/reject vs content edit
+    const clientA = new Client({ connectionString: TEST_DATABASE_URL });
+    const clientB = new Client({ connectionString: TEST_DATABASE_URL });
+    await clientA.connect();
+    await clientB.connect();
+    try {
+      // ON CONFLICT fallback branch on new stage 'onlem' for criterion 35
+      await clientA.query('BEGIN');
+      await clientA.query(
+        `INSERT INTO public.puko_degerlendirmeleri (alt_olcut_id, donem_id, puko_asamasi, aciklama, durum, red_nedeni)
+         VALUES (35, $1, 'onlem', '<p>Ilk insert</p>', 'Reddedildi', 'Eski ret')`,
+        [donemActiveId]
+      );
+      const bFallbackPromise = clientB.query(
+        `SELECT public.save_puko_with_evidence_merge($1::uuid, 35, 'onlem', '[]'::jsonb, '[]'::jsonb, 'full', '<p>Farkli B metni</p>', NULL, false, NULL, false, $2::uuid, false) AS res`,
+        [donemActiveId, userId]
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      await clientA.query('COMMIT');
+      const bFallbackRes = (await bFallbackPromise).rows[0].res;
+      assert.equal(bFallbackRes.created, false, 'Must hit ON CONFLICT fallback branch');
+      assert.equal(bFallbackRes.content_changed, true);
+      assert.equal(bFallbackRes.data.durum, 'Beklemede');
+      assert.equal(bFallbackRes.data.red_nedeni, null);
+
+      // ON CONFLICT fallback with identical content preserves existing durum/red_nedeni
+      await clientA.query('BEGIN');
+      await clientA.query(
+        `INSERT INTO public.puko_degerlendirmeleri (alt_olcut_id, donem_id, puko_asamasi, aciklama, durum, red_nedeni)
+         VALUES (35, $1, 'olgunluk', '<p>Ayni metin</p>', 'Onaylandı', NULL)`,
+        [donemActiveId]
+      );
+      const bFallbackSamePromise = clientB.query(
+        `SELECT public.save_puko_with_evidence_merge($1::uuid, 35, 'olgunluk', '[]'::jsonb, '[]'::jsonb, 'full', '<p>Ayni metin</p>', NULL, false, NULL, false, $2::uuid, false) AS res`,
+        [donemActiveId, userId]
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      await clientA.query('COMMIT');
+      const bFallbackSameRes = (await bFallbackSamePromise).rows[0].res;
+      assert.equal(bFallbackSameRes.created, false);
+      assert.equal(bFallbackSameRes.content_changed, false);
+      assert.equal(bFallbackSameRes.data.durum, 'Onaylandı');
+
+      // Bidirectional collision Direction 1: Approve holds canonical locks, content edit waits -> final BOTH bekliyor + Beklemede
+      await clientA.query('BEGIN');
+      await clientA.query(
+        `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'approve', $2::uuid, NULL) AS res`,
+        [donemActiveId, odrId]
+      );
+      const bEditWaitPromise = clientB.query(
+        `SELECT public.save_odr_with_evidence_merge($1::uuid, 34, $2::jsonb, $3::jsonb, 'full', '<p>Yarisan edit 1</p>', '<p>Updated EN Text</p>', NULL, NULL, false, false, false) AS res`,
+        [
+          donemActiveId,
+          JSON.stringify(mergedOdr.kanitlar),
+          JSON.stringify(['id:ev-attach-2', 'id:ev-attach-3', 'url:https://ilahiyat.ogu.edu.tr/duyuru']),
+        ]
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      await clientA.query('COMMIT');
+      await bEditWaitPromise;
+
+      const afterDir1 = await client.query(
+        `SELECT
+          (SELECT onay_durumu FROM public.ozdegerlendirme_raporlari WHERE id = $1) AS odr_status,
+          (SELECT count(*) FROM public.puko_degerlendirmeleri WHERE alt_olcut_id = 34 AND donem_id = $2 AND durum <> 'Beklemede') AS non_pending_puko`,
+        [odrId, donemActiveId]
+      );
+      assert.equal(afterDir1.rows[0].odr_status, 'bekliyor');
+      assert.equal(Number(afterDir1.rows[0].non_pending_puko), 0, 'Zero split-brain after approve -> edit collision');
+
+      // Bidirectional collision Direction 2: Content edit holds locks, reject waits -> final BOTH reddedildi + Reddedildi
+      await clientA.query('BEGIN');
+      await clientA.query(
+        `SELECT public.save_odr_with_evidence_merge($1::uuid, 34, $2::jsonb, $3::jsonb, 'full', '<p>Yarisan edit 2</p>', '<p>Updated EN Text</p>', NULL, NULL, false, false, false) AS res`,
+        [
+          donemActiveId,
+          JSON.stringify(mergedOdr.kanitlar),
+          JSON.stringify(['id:ev-attach-2', 'id:ev-attach-3', 'url:https://ilahiyat.ogu.edu.tr/duyuru']),
+        ]
+      );
+      const bRejectWaitPromise = clientB.query(
+        `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'reject', $2::uuid, 'Cakisma sonrasi ret') AS res`,
+        [donemActiveId, odrId]
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      await clientA.query('COMMIT');
+      await bRejectWaitPromise;
+
+      const afterDir2 = await client.query(
+        `SELECT
+          (SELECT onay_durumu FROM public.ozdegerlendirme_raporlari WHERE id = $1) AS odr_status,
+          (SELECT count(*) FROM public.puko_degerlendirmeleri WHERE alt_olcut_id = 34 AND donem_id = $2 AND durum <> 'Reddedildi') AS non_rejected_puko`,
+        [odrId, donemActiveId]
+      );
+      assert.equal(afterDir2.rows[0].odr_status, 'reddedildi');
+      assert.equal(Number(afterDir2.rows[0].non_rejected_puko), 0, 'Zero split-brain after edit -> reject collision');
+
+      // Bidirectional collision Direction 2b: Content edit holds locks, approve waits -> final BOTH onaylandi + Onaylandı
+      await clientA.query('BEGIN');
+      await clientA.query(
+        `SELECT public.save_odr_with_evidence_merge($1::uuid, 34, $2::jsonb, $3::jsonb, 'full', '<p>Yarisan edit 3</p>', '<p>Updated EN Text</p>', NULL, NULL, false, false, false) AS res`,
+        [
+          donemActiveId,
+          JSON.stringify(mergedOdr.kanitlar),
+          JSON.stringify(['id:ev-attach-2', 'id:ev-attach-3', 'url:https://ilahiyat.ogu.edu.tr/duyuru']),
+        ]
+      );
+      const bApproveWaitPromise = clientB.query(
+        `SELECT public.set_odr_and_puko_approval_status($1::uuid, 34, 'approve', $2::uuid, NULL) AS res`,
+        [donemActiveId, odrId]
+      );
+      await new Promise((r) => setTimeout(r, 150));
+      await clientA.query('COMMIT');
+      await bApproveWaitPromise;
+
+      const afterDir2b = await client.query(
+        `SELECT
+          (SELECT onay_durumu FROM public.ozdegerlendirme_raporlari WHERE id = $1) AS odr_status,
+          (SELECT count(*) FROM public.puko_degerlendirmeleri WHERE alt_olcut_id = 34 AND donem_id = $2 AND durum <> 'Onaylandı') AS non_approved_puko`,
+        [odrId, donemActiveId]
+      );
+      assert.equal(afterDir2b.rows[0].odr_status, 'onaylandi');
+      assert.equal(Number(afterDir2b.rows[0].non_approved_puko), 0, 'Zero split-brain after edit -> approve collision');
+    } finally {
+      await clientA.end();
+      await clientB.end();
+    }
+
+    console.log('PASS [7] 20261207 status reset, partial stale guards, ON CONFLICT fallback, atomic approval RPC & bidirectional collision tests verified.');
 
     console.log('\nALL ISOLATED POSTGRESQL 20261203 MIGRATION & MERGE RPC TESTS PASSED!');
   } finally {

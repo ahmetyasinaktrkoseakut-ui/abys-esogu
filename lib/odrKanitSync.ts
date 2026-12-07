@@ -734,3 +734,157 @@ export function determinePukoSaveMode(params: {
   return aciklamaChanged || riskChanged || ustBirimChanged ? 'full' : 'evidence_only';
 }
 
+/**
+ * Builds `save_odr_with_evidence_merge` RPC arguments without forwarding
+ * pre-lock stale text fields when omitted by partial callers.
+ */
+export function buildOdrSaveRpcPayload(params: {
+  donemId: string;
+  altOlcutId: number;
+  clientKanitlar: unknown[];
+  baseIdentities: string[];
+  saveMode: 'full' | 'evidence_only';
+  incoming: {
+    icerik?: string | null;
+    icerik_en?: string | null;
+    birim_anket_degerlendirmesi?: string | null;
+    yonetici_anket_analizi?: string | null;
+  };
+  isAdmin: boolean;
+}) {
+  const { donemId, altOlcutId, clientKanitlar, baseIdentities, saveMode, incoming, isAdmin } = params;
+  const isFull = saveMode === 'full';
+  return {
+    p_donem_id: donemId,
+    p_alt_olcut_id: altOlcutId,
+    p_client_kanitlar: clientKanitlar,
+    p_base_identities: baseIdentities,
+    p_save_mode: saveMode,
+    p_icerik: isFull && incoming.icerik !== undefined ? (incoming.icerik ?? '') : null,
+    p_icerik_en: isFull && incoming.icerik_en !== undefined ? (incoming.icerik_en ?? '') : null,
+    p_birim_anket:
+      isFull && incoming.birim_anket_degerlendirmesi !== undefined
+        ? incoming.birim_anket_degerlendirmesi
+        : null,
+    p_yonetici_anket:
+      isFull && incoming.yonetici_anket_analizi !== undefined
+        ? incoming.yonetici_anket_analizi
+        : null,
+    p_update_birim_anket: isFull && incoming.birim_anket_degerlendirmesi !== undefined,
+    p_update_yonetici_anket: isFull && incoming.yonetici_anket_analizi !== undefined,
+    p_is_admin: isAdmin,
+  };
+}
+
+/**
+ * Builds `save_puko_with_evidence_merge` RPC arguments without forwarding
+ * pre-lock stale `aciklama` when omitted by partial risk/recommendation updates.
+ */
+export function buildPukoSaveRpcPayload(params: {
+  donemId: string;
+  altOlcutId: number;
+  stage: string;
+  clientKanitlar: unknown[];
+  baseIdentities: string[];
+  saveMode: 'full' | 'evidence_only';
+  incoming: {
+    aciklama?: string | null;
+    risk_analizi?: string | null;
+    ust_birim_onerileri?: unknown;
+  };
+  userId: string;
+  isAdmin: boolean;
+}) {
+  const { donemId, altOlcutId, stage, clientKanitlar, baseIdentities, saveMode, incoming, userId, isAdmin } =
+    params;
+  const isFull = saveMode === 'full';
+  return {
+    p_donem_id: donemId,
+    p_alt_olcut_id: altOlcutId,
+    p_puko_asamasi: stage,
+    p_client_kanitlar: clientKanitlar,
+    p_base_identities: baseIdentities,
+    p_save_mode: saveMode,
+    p_aciklama: isFull && incoming.aciklama !== undefined ? (incoming.aciklama ?? '') : null,
+    p_risk_analizi:
+      isFull && incoming.risk_analizi !== undefined ? incoming.risk_analizi : null,
+    p_update_risk_analizi: isFull && incoming.risk_analizi !== undefined,
+    p_ust_birim_onerileri:
+      isFull && incoming.ust_birim_onerileri !== undefined
+        ? incoming.ust_birim_onerileri
+        : null,
+    p_update_ust_birim: isFull && incoming.ust_birim_onerileri !== undefined,
+    p_user_id: userId,
+    p_is_admin: isAdmin,
+  };
+}
+
+/**
+ * Ensures optional caller-supplied `altOlcutId`/`donemId` do not conflict with the resolved report row.
+ */
+export function validateApprovalScopeConsistency(params: {
+  report: { alt_olcut_id: string | number; donem_id: string };
+  altOlcutId?: unknown;
+  donemId?: unknown;
+}): { valid: true } | { valid: false; error: string } {
+  const { report, altOlcutId, donemId } = params;
+  if (altOlcutId !== undefined && altOlcutId !== null && String(altOlcutId).trim() !== '') {
+    if (String(altOlcutId).trim() !== String(report.alt_olcut_id).trim()) {
+      return { valid: false, error: 'Gönderilen alt ölçüt kimliği rapor kaydıyla uyuşmuyor.' };
+    }
+  }
+  if (donemId !== undefined && donemId !== null && String(donemId).trim() !== '') {
+    if (String(donemId).trim() !== String(report.donem_id).trim()) {
+      return { valid: false, error: 'Gönderilen dönem kimliği rapor kaydıyla uyuşmuyor.' };
+    }
+  }
+  return { valid: true };
+}
+
+/**
+ * Maps `set_odr_and_puko_approval_status` RPC errors to explicit HTTP status & message.
+ */
+export function mapApprovalRpcErrorToHttp(error: { code?: string; message?: string } | null | undefined): {
+  status: number;
+  error: string;
+} | null {
+  if (!error) return null;
+  const code = error.code || '';
+  const message = error.message || '';
+  if (message.includes('E_PERIOD_NOT_FOUND')) {
+    return { status: 404, error: 'Belirtilen dönem bulunamadı.' };
+  }
+  if (message.includes('E_ODR_NOT_FOUND')) {
+    return { status: 404, error: 'Belirtilen rapor bulunamadı.' };
+  }
+  if (message.includes('E_PERIOD_SEALED')) {
+    return { status: 400, error: 'Mühürlenmiş dönemlerde onay/ret işlemi yapılamaz.' };
+  }
+  if (message.includes('E_PERIOD_INACTIVE')) {
+    return { status: 400, error: 'Yalnızca aktif döneme ait raporlar üzerinde işlem yapılabilir.' };
+  }
+  if (message.includes('E_ODR_SCOPE_MISMATCH')) {
+    return { status: 400, error: 'Rapor kimliği ile ölçüt/dönem kapsamı eşleşmiyor.' };
+  }
+  if (message.includes('E_INVALID_INPUT')) {
+    return { status: 400, error: 'Geçersiz onay/ret işlem parametreleri.' };
+  }
+  if (code === '55P03' || code === '40P01') {
+    return {
+      status: 409,
+      error: 'Eşzamanlı kayıt kilidi nedeniyle işlem tamamlanamadı. Lütfen tekrar deneyiniz.',
+    };
+  }
+  return null;
+}
+
+/**
+ * Side effects (activity log, notifications, email) run only when the atomic approval RPC
+ * applied an actual state change (`duplicate !== true`).
+ */
+export function shouldRunApprovalSideEffects(
+  rpcPayload: { duplicate?: boolean } | null | undefined
+): boolean {
+  return Boolean(rpcPayload && rpcPayload.duplicate !== true);
+}
+

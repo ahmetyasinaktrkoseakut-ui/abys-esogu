@@ -21,7 +21,6 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { getAssignedLetter } from '@/lib/utils';
 import DOMPurify from 'dompurify';
-import { logAction } from '@/lib/logger';
 import { degerlendirTekOdr } from '@/lib/pukoStresTesti';
 import { useTranslations } from 'next-intl';
 
@@ -152,82 +151,19 @@ export default function VeriOnayiPage() {
   const executeApprove = async (id: string) => {
     try {
       setIsSubmitting(true);
-      
-      // 1. Raporu ve PUKÖ aşamalarının anlık durumlarını (snapshot) al
-      const { data: report, error: reportFetchError } = await supabase
-        .from('ozdegerlendirme_raporlari')
-        .select('id, alt_olcut_id, donem_id, onay_durumu, red_nedeni, olusturan_id, kullanici_id, user_id')
-        .eq('id', id)
-        .maybeSingle();
-      if (reportFetchError) throw reportFetchError;
-      if (!report) throw new Error(tApproval('report_not_found'));
 
-      const { data: currentStages, error: stagesFetchError } = await supabase
-        .from('puko_degerlendirmeleri')
-        .select('id, durum, red_nedeni')
-        .eq('alt_olcut_id', report.alt_olcut_id)
-        .eq('donem_id', report.donem_id);
-      if (stagesFetchError) throw stagesFetchError;
+      const res = await fetch('/api/rapor/onayla', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          raporId: id,
+          bildirimMesaj: 'Özdeğerlendirme Raporunuz ONAYLANDI.',
+        }),
+      });
 
-      // 2. Raporu onayla
-      const { error: reportError } = await supabase
-        .from('ozdegerlendirme_raporlari')
-        .update({ onay_durumu: 'onaylandi', red_nedeni: null })
-        .eq('id', id);
-
-      if (reportError) throw reportError;
-
-      // 3. PUKÖ Tablosundaki ilgili tüm bildirimleri 'Onaylandı' yap
-      const { error: pukoError } = await supabase
-        .from('puko_degerlendirmeleri')
-        .update({ durum: 'Onaylandı', red_nedeni: null })
-        .eq('alt_olcut_id', report.alt_olcut_id)
-        .eq('donem_id', report.donem_id);
-
-      if (pukoError) {
-        // Telafi: ÖDR tablosunu eski onay_durumu ve red_nedeni değerine geri al
-        try {
-          await supabase
-            .from('ozdegerlendirme_raporlari')
-            .update({
-              onay_durumu: report.onay_durumu || 'bekliyor',
-              red_nedeni: report.red_nedeni || null
-            })
-            .eq('id', id);
-        } catch (rollbackErr) {
-          console.error("ÖDR telafi geri alma hatası:", rollbackErr);
-        }
-        throw new Error(tApproval('puko_update_error', { error: pukoError.message }));
-      }
-
-      // 4. Her iki güncelleme de başarılı olduktan sonra işlem logu ve bildirim
-      try {
-        await logAction({
-          supabase,
-          islemTipi: 'UPDATE',
-          tabloAdi: 'ozdegerlendirme_raporlari (onay)',
-          kayitId: id,
-          yeniVeri: { durum: 'Onaylandı', alt_olcut_id: report.alt_olcut_id }
-        });
-      } catch (logErr) {
-        console.warn("Log kaydı oluşturulamadı:", logErr);
-      }
-
-      // Bildirim Ekleme İşlemi
-      const { data: { user: currentUser } } = await supabase.auth.getUser();
-      const targetUserId = report.olusturan_id || report.kullanici_id || report.user_id || null;
-      if (currentUser) {
-        try {
-          await supabase.from('bildirimler').insert({
-            gonderen_id: currentUser.id,
-            alici_id: targetUserId,
-            mesaj: `Özdeğerlendirme Raporunuz ONAYLANDI.`,
-            tip: 'onay',
-            ilgili_kayit_id: report.alt_olcut_id
-          });
-        } catch (e) {
-          console.warn("Bildirim tablosu henüz oluşturulmamış olabilir.", e);
-        }
+      const resJson = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(resJson.error || tApproval('approve_error'));
       }
 
       setIsApproveConfirmModalOpen(false);

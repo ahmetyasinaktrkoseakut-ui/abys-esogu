@@ -15,7 +15,6 @@ import { useTranslations, useLocale } from 'next-intl';
 import { useRouter } from '@/i18n/routing';
 import { getLocalizedField } from '@/lib/i18n-utils';
 import { usePeriod } from '@/contexts/PeriodContext';
-import { logAction } from '@/lib/logger';
 import RichTextEditor, { RichTextEditorRef } from '@/components/RichTextEditor';
 import { validateFileSize, getAssignedLetter, toProxyStorageUrl, sanitizeReportHtmlLinks } from '@/lib/utils';
 import { validateUploadedFile } from '@/lib/fileValidation';
@@ -714,137 +713,24 @@ export default function OzdegerlendirmeRaporuClient({ params }: OzdegerlendirmeR
   const executeApprove = async (recordToApprove: any) => {
     setIsActionSubmitting(true);
     try {
-      // 1. Önce anlık snapshot al
-      const [
-        { data: currentOdr, error: odrFetchErr },
-        { data: currentStages, error: stagesFetchErr }
-      ] = await Promise.all([
-        supabase
-          .from('ozdegerlendirme_raporlari')
-          .select('id, onay_durumu, red_nedeni')
-          .eq('id', recordToApprove.id)
-          .single(),
-        supabase
-          .from('puko_degerlendirmeleri')
-          .select('id, durum, red_nedeni')
-          .eq('alt_olcut_id', resolvedParams.id)
-          .eq('donem_id', selectedPeriod?.id)
-      ]);
+      const res = await fetch('/api/rapor/onayla', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          raporId: recordToApprove.id,
+          altOlcutId: resolvedParams.id,
+          donemId: selectedPeriod?.id,
+          bildirimMesaj: 'Özdeğerlendirme Raporunuz ONAYLANDI.',
+        }),
+      });
 
-      if (odrFetchErr) throw odrFetchErr;
-      if (stagesFetchErr) throw stagesFetchErr;
-
-      // 2. ÖDR tablosunu güncelle ve gerçekten 1 satır güncellendiğini doğrula
-      const { data: updatedOdr, error: odrError } = await supabase
-        .from('ozdegerlendirme_raporlari')
-        .update({ onay_durumu: 'onaylandi', red_nedeni: null })
-        .eq('id', recordToApprove.id)
-        .select('id')
-        .maybeSingle();
-      if (odrError) throw odrError;
-      if (!updatedOdr?.id) {
-        throw new Error('Özdeğerlendirme raporu güncellenemedi (yetki veya kayıt bulunamadı).');
-      }
-
-      // 3. PUKÖ tablosundaki o alt ölçüte ait tüm beklenen kayıtları 'Onaylandı' yap ve sayıyı doğrula
-      const expectedStageIds = new Set((currentStages || []).map((s: any) => String(s.id)));
-      const { data: updatedPukoRows, error: pukoError } = await supabase
-        .from('puko_degerlendirmeleri')
-        .update({ durum: 'Onaylandı', red_nedeni: null })
-        .eq('alt_olcut_id', resolvedParams.id)
-        .eq('donem_id', selectedPeriod?.id)
-        .select('id');
-
-      const updatedStageIds = new Set((updatedPukoRows || []).map((r: any) => String(r.id)));
-      const pukoRowsMissing = Array.from(expectedStageIds).some(id => !updatedStageIds.has(id));
-
-      if (pukoError || pukoRowsMissing) {
-        // Telafi: ÖDR'yi ve kısmen güncellenmiş PUKÖ satırlarını eski haline geri döndür
-        const rollbackErrors: string[] = [];
-        try {
-          const { data: rbOdr, error: rbOdrErr } = await supabase
-            .from('ozdegerlendirme_raporlari')
-            .update({
-              onay_durumu: currentOdr?.onay_durumu || 'bekliyor',
-              red_nedeni: currentOdr?.red_nedeni || null,
-            })
-            .eq('id', recordToApprove.id)
-            .select('id')
-            .maybeSingle();
-          if (rbOdrErr) {
-            rollbackErrors.push(`ÖDR geri alınamadı: ${rbOdrErr.message}`);
-          } else if (!rbOdr?.id) {
-            rollbackErrors.push('ÖDR geri alma işlemi hiçbir satırı güncellemedi.');
-          }
-
-          if (currentStages && currentStages.length > 0 && updatedStageIds.size > 0) {
-            const pukoRollbackResults = await Promise.all(
-              currentStages
-                .filter((stage: any) => updatedStageIds.has(String(stage.id)))
-                .map(async (stage: any) => {
-                  const { data: rbPuko, error: rbPukoErr } = await supabase
-                    .from('puko_degerlendirmeleri')
-                    .update({ durum: stage.durum, red_nedeni: stage.red_nedeni })
-                    .eq('id', stage.id)
-                    .select('id')
-                    .maybeSingle();
-                  if (rbPukoErr) return `PUKÖ #${stage.id}: ${rbPukoErr.message}`;
-                  if (!rbPuko?.id) return `PUKÖ #${stage.id} güncellenemedi`;
-                  return null;
-                })
-            );
-            for (const errMsg of pukoRollbackResults) {
-              if (errMsg) rollbackErrors.push(errMsg);
-            }
-          }
-        } catch (rollbackErr: any) {
-          console.error('ÖDR/PUKÖ telafi geri alma hatası:', rollbackErr);
-          rollbackErrors.push(rollbackErr?.message || 'Beklenmeyen geri alma hatası');
-        }
-
-        const reason = pukoError
-          ? pukoError.message
-          : `Beklenen ${expectedStageIds.size} PUKÖ kaydından ${updatedStageIds.size} tanesi güncellenebildi.`;
-        if (rollbackErrors.length > 0) {
-          console.error('ÖDR/PUKÖ telafi geri alma hataları:', rollbackErrors);
-          throw new Error(
-            `PUKÖ tablosu güncellenemedi (${reason}). UYARI: Telafi geri alması başarısız oldu (${rollbackErrors.join('; ')}); kısmi güncelleme kalmış olabilir, lütfen kontrol ediniz.`
-          );
-        }
-        throw new Error(`PUKÖ tablosu güncellenemedi (${reason}). ÖDR durumu geri alındı.`);
-      }
-
-      try {
-        await logAction({
-          supabase,
-          islemTipi: 'UPDATE',
-          tabloAdi: 'ozdegerlendirme_raporlari (onay)',
-          kayitId: recordToApprove.id,
-          yeniVeri: { durum: 'Onaylandı', alt_olcut_id: resolvedParams.id },
-        });
-      } catch (logErr) {
-        console.warn('Onay log kaydı oluşturulamadı:', logErr);
-      }
-
-      // Bildirim Ekleme İşlemi
-      const { data: { user: currentUser } } = await supabase.auth.getUser();
-      const targetUserId = recordToApprove.olusturan_id || recordToApprove.kullanici_id || recordToApprove.user_id || null;
-      
-      if (currentUser) {
-        try {
-          await supabase.from('bildirimler').insert({
-            gonderen_id: currentUser.id,
-            alici_id: targetUserId,
-            mesaj: `Özdeğerlendirme Raporunuz ONAYLANDI.`,
-            tip: 'onay',
-            ilgili_kayit_id: resolvedParams.id
-          });
-        } catch (e) {
-          console.warn("Bildirim tablosu henüz oluşturulmamış olabilir.", e);
-        }
+      const resJson = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(resJson.error || 'Onay işlemi tamamlanamadı.');
       }
 
       setOnayDurumu('onaylandi');
+      setRedNedeni(null);
       setIsApproveConfirmModalOpen(false);
       alert(t('approve_success'));
     } catch (err: any) {

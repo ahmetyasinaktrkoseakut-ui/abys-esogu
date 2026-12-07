@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { logAction } from '@/lib/logger';
 import { executeWithLockRetry, RETRYABLE_PG_LOCK_CODES } from '@/lib/kanitAdlandirma';
 import {
+  buildOdrSaveRpcPayload,
   determineOdrSaveMode,
   extractEvidenceIdentities,
   validateBaseEvidenceIdentitiesPayload,
@@ -89,32 +90,27 @@ export async function POST(request: Request) {
       );
     }
 
-    // 3. Atomik 3 yollu kanıt birleştirme + onay_durumu/red_nedeni korumalı kayıt RPC'si
+    // 3. Atomik 3 yollu kanıt birleştirme + gerçek içerik değişikliğinde onay sıfırlama RPC'si
+    const rpcPayloadArgs = buildOdrSaveRpcPayload({
+      donemId: safeDonemId,
+      altOlcutId: parsedAltOlcutId,
+      clientKanitlar,
+      baseIdentities: baseCheck.identities,
+      saveMode,
+      incoming: {
+        icerik,
+        icerik_en,
+        birim_anket_degerlendirmesi,
+        yonetici_anket_analizi,
+      },
+      isAdmin,
+    });
     const rpcResult = await executeWithLockRetry(async () => {
       const controller = new AbortController();
       const timeoutHandle = setTimeout(() => controller.abort(), RPC_ABORT_TIMEOUT_MS);
       try {
         return await supabaseAdmin
-          .rpc('save_odr_with_evidence_merge', {
-            p_donem_id: safeDonemId,
-            p_alt_olcut_id: parsedAltOlcutId,
-            p_client_kanitlar: clientKanitlar,
-            p_base_identities: baseCheck.identities,
-            p_save_mode: saveMode,
-            p_icerik: saveMode === 'full' ? icerik ?? existingRecord?.icerik ?? '' : null,
-            p_icerik_en: saveMode === 'full' ? icerik_en ?? existingRecord?.icerik_en ?? '' : null,
-            p_birim_anket:
-              saveMode === 'full' && birim_anket_degerlendirmesi !== undefined
-                ? birim_anket_degerlendirmesi
-                : null,
-            p_yonetici_anket:
-              saveMode === 'full' && yonetici_anket_analizi !== undefined
-                ? yonetici_anket_analizi
-                : null,
-            p_update_birim_anket: saveMode === 'full' && birim_anket_degerlendirmesi !== undefined,
-            p_update_yonetici_anket: saveMode === 'full' && yonetici_anket_analizi !== undefined,
-            p_is_admin: isAdmin,
-          })
+          .rpc('save_odr_with_evidence_merge', rpcPayloadArgs)
           .abortSignal(controller.signal);
       } finally {
         clearTimeout(timeoutHandle);

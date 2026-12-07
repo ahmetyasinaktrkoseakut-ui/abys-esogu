@@ -99,81 +99,19 @@ export default function BildirimlerTableClient({ initialData, isApprover = false
     try {
       const activePeriodId = row.donem_id || selectedPeriod?.id;
 
-      // 0. Anlık snapshot al (id, onay_durumu ve her satırın red_nedeni ile birlikte)
-      const [
-        { data: currentOdr, error: odrFetchErr },
-        { data: currentStages, error: stagesFetchErr }
-      ] = await Promise.all([
-        supabase
-          .from('ozdegerlendirme_raporlari')
-          .select('id, onay_durumu, red_nedeni')
-          .eq('alt_olcut_id', String(row.alt_olcut_id))
-          .eq('donem_id', activePeriodId)
-          .maybeSingle(),
-        supabase
-          .from('puko_degerlendirmeleri')
-          .select('id, durum, red_nedeni')
-          .eq('alt_olcut_id', row.alt_olcut_id)
-          .eq('donem_id', activePeriodId)
-      ]);
+      const res = await fetch('/api/rapor/onayla', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          altOlcutId: row.alt_olcut_id,
+          donemId: activePeriodId,
+          bildirimMesaj: `${row.alt_olcutler?.kod || 'Alt Ölçüt'} Değerlendirmesi ONAYLANDI.`,
+        }),
+      });
 
-      if (odrFetchErr) throw odrFetchErr;
-      if (stagesFetchErr) throw stagesFetchErr;
-
-      // 1. PUKÖ tablosundaki o alt ölçüte ve döneme ait TÜM kayıtları 'Onaylandı' yap
-      let pukoQuery = supabase
-        .from('puko_degerlendirmeleri')
-        .update({ durum: 'Onaylandı', red_nedeni: null })
-        .eq('alt_olcut_id', row.alt_olcut_id);
-
-      if (activePeriodId) {
-        pukoQuery = pukoQuery.eq('donem_id', activePeriodId);
-      }
-      const { error: pukoError } = await pukoQuery;
-      if (pukoError) throw pukoError;
-
-      // 2. Özdeğerlendirme raporu tablosundaki onay durumunu da 'onaylandi' yap
-      let ozdQuery = supabase
-        .from('ozdegerlendirme_raporlari')
-        .update({ onay_durumu: 'onaylandi', red_nedeni: null })
-        .eq('alt_olcut_id', String(row.alt_olcut_id));
-      if (activePeriodId) {
-        ozdQuery = ozdQuery.eq('donem_id', activePeriodId);
-      }
-      const { error: ozdError } = await ozdQuery;
-      if (ozdError) {
-        // Telafi: PUKÖ satırlarının her birini kendi id'si üzerinden eski durumuna geri döndür
-        try {
-          if (currentStages && currentStages.length > 0) {
-            await Promise.all(
-              currentStages.map(stage =>
-                supabase
-                  .from('puko_degerlendirmeleri')
-                  .update({ durum: stage.durum, red_nedeni: stage.red_nedeni })
-                  .eq('id', stage.id)
-              )
-            );
-          }
-        } catch (rollbackErr) {
-          console.error("PUKÖ satırları telafi geri alma hatası:", rollbackErr);
-        }
-        throw new Error(`ÖDR onay durumu güncellenemedi (${ozdError.message}). PUKÖ durumları geri alındı.`);
-      }
-
-      // 3. Bildirim tablosuna onay bildirimi ekle
-      try {
-        const { data: { user: currentUser } } = await supabase.auth.getUser();
-        if (currentUser) {
-          await supabase.from('bildirimler').insert({
-            gonderen_id: currentUser.id,
-            alici_id: row.user_id || null,
-            mesaj: `${row.alt_olcutler?.kod || 'Alt Ölçüt'} Değerlendirmesi ONAYLANDI.`,
-            tip: 'onay',
-            ilgili_kayit_id: String(row.alt_olcut_id)
-          });
-        }
-      } catch (e) {
-        console.warn("Bildirim tablosu hatası:", e);
+      const resJson = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(resJson.error || 'Onay işlemi tamamlanamadı.');
       }
 
       setData(prev => prev.filter(item => item.alt_olcut_id !== row.alt_olcut_id));

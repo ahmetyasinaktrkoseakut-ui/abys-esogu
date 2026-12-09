@@ -178,7 +178,7 @@ export async function POST(request: Request) {
           const appUrl = (
             process.env.APP_URL ||
             process.env.NEXT_PUBLIC_APP_URL ||
-            'https://abys-ivory.vercel.app'
+            'https://abys.ilahiyat.ogu.edu.tr'
           ).replace(/\/+$/, '');
           const emailHtml = createRejectionEmailHtml({
             hocaAdi: targetProfile.ad_soyad || 'Öğretim Elemanımız',

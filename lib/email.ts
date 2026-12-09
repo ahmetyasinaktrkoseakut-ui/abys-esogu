@@ -60,7 +60,7 @@ function getEmailConfig() {
   const gmailPass = process.env.GMAIL_APP_PASSWORD?.replace(/\s+/g, '');
   const apiKey = process.env.RESEND_API_KEY?.trim();
   const from = process.env.EMAIL_FROM?.trim() || (gmailUser ? `"ESOGÜ İlahiyat ABYS" <${gmailUser}>` : 'ESOGÜ İlahiyat Akreditasyon <onboarding@resend.dev>');
-  const appUrl = (process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || 'https://abys-ivory.vercel.app').replace(/\/+$/, '');
+  const appUrl = (process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL || 'https://abys.ilahiyat.ogu.edu.tr').replace(/\/+$/, '');
   return { gmailUser, gmailPass, apiKey, from, appUrl };
 }
 
@@ -310,7 +310,7 @@ export function createRejectionEmailHtml({
 }): string {
   const loginUrl = `${appUrl}/tr/login`;
   const logoUrl = appUrl.startsWith('http://localhost')
-    ? 'https://abys-ivory.vercel.app/esogu-abys-logo.png'
+    ? 'https://abys.ilahiyat.ogu.edu.tr/esogu-abys-logo.png'
     : `${appUrl}/esogu-abys-logo.png`;
   const safeHocaAdi = escapeHtml(hocaAdi);
   const safeOlcutKodu = escapeHtml(olcutKodu);
@@ -425,7 +425,7 @@ export function createAnnouncementEmailHtml({
 }): string {
   const loginUrl = `${appUrl}/tr/login`;
   const logoUrl = appUrl.startsWith('http://localhost')
-    ? 'https://abys-ivory.vercel.app/esogu-abys-logo.png'
+    ? 'https://abys.ilahiyat.ogu.edu.tr/esogu-abys-logo.png'
     : `${appUrl}/esogu-abys-logo.png`;
   const safeBaslik = escapeHtml(baslik);
   const formattedContent = (icerik || '')
